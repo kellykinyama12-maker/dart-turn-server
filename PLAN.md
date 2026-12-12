@@ -25,10 +25,10 @@ client and ICE agent.
 |---|---|---|
 | `src/wire.js` (1361) | `lib/src/wire.dart` | 1 ✅ |
 | `src/peer_policy.js` (258) | `lib/src/peer_policy.dart` | 1 ✅ |
-| `src/random.js`, `udp_buffers.js` | folded into `wire.dart` / server options | 1–3 |
+| `src/random.js`, `udp_buffers.js` | `wire.dart` (`randomBytes`), `lib/src/udp_buffers.dart` | 1, 3 ✅ |
 | `src/session.js` (2418) | `lib/src/session.dart` + `lib/src/events.dart` | 2 ✅ |
-| `src/server.js` (2501) | `lib/src/server.dart` | 3–5 |
-| `src/socket.js` (1709) | `lib/src/transport/…` (udp, tcp, tls, ws, dtls) + relay sockets | 3–6 |
+| `src/server.js` (2501) | `lib/src/server.dart` (+ `net_util.dart`) | 3 ✅ (UDP), 4–6 |
+| `src/socket.js` (1709) | `lib/src/socket.dart` (`TurnSocket`) | 3 ✅ (UDP), 4–6 |
 | `index.js` (256), `index.d.ts` | `lib/turn_server.dart` (`createServer`, `connect`, `getPublicIP`, …) | 3, 7 |
 | `src/ice_candidate.js` (507) | `lib/src/ice/candidate.dart` | 8 |
 | `src/ice_agent.js` (4076) | `lib/src/ice/agent.dart` | 8 |
@@ -56,7 +56,21 @@ client and ICE agent.
      - Events keep their JS names and arguments through a small Node-style `EventEmitter`. Hook payloads are typed (`AllocateInfo` etc.); `lifetime` stays mutable, as in the JS.
      - `setContext` takes a map, so "key present with null" keeps its JS meaning.
      - `Allocation.defer()` replaces `socket.js` setting `alloc._confirmed = true`.
-     - DONT-FRAGMENT is always 420, because nothing sets `supportsDontFragment` (kept as an option).3. **Server over UDP** (`server.js` + UDP `socket.js`): relay sockets and port ranges, security defaults (`allowPrivatePeers`, `ipQuota`, `unallocatedTimeout`, …), rate limiting, `relay.local`, Binding amplification guard. Port dart-webrtc's `turn_server_test.dart` scenarios as a cross-check.
+     - DONT-FRAGMENT is always 420, because nothing sets `supportsDontFragment` (kept as an option).
+
+3. **Server over UDP** ✅ (`server.js` + the UDP half of `socket.js`): `TurnServer` and `TurnSocket`.
+   - **Listeners:** UDP on its own sockets (the unspecified address split per interface address), or an external socket shared with another protocol (`handlePacket` / `hasClient`, RFC 9443).
+   - **Admission:** stateless Binding answers and 401 challenges for unknown 5-tuples (no client kept), only STUN requests open a client, `maxConnections`, the `accept` hook and `realmCallback` (deferred, fail-closed), drop-not-queue while a decision is pending.
+   - **Relay:** ports from the range (random walk, EVEN-PORT and RESERVATION-TOKEN, `relayCallback`, 440 on a family mismatch), relay-to-relay in memory, `relay.local`, the own-address rules (RFC 8656 §21.1.7), ICMP for failed sends.
+   - **Limits:** user, IP and total quotas, `maxDataSize`, permission and channel caps (live entries only), idle reaping, drain and stop, statistics, `getConfiguration` / `setConfiguration`.
+   - **Tests:** 93 tests over real loopback sockets, failing on any `clientError` or server `error`. Mutation-checked: 79 mutants, 12 survivors in the first run (11 distinct). Nine got tests. Two are equivalent: `hasClient`'s source-port pre-filter is only a speed-up, and its destroyed check guards a table `stop()` has already emptied.
+   - **Port notes:**
+     - `listen()` and `start()` return a Future that completes once the sockets are bound; `stop()` and `drain()` return Futures.
+     - Interface addresses are listed asynchronously in Dart, so the own-address cache is loaded before listening and refreshed in the background every 30 s. `listInterfaces` can be injected (tests use it).
+     - `setConfiguration` takes a map, as in the JS; a malformed value throws `ArgumentError` (JS `TypeError`), a fixed one `InvalidModificationError`.
+     - `maxDataSize` is checked by one hook that reads the live value. The JS picked a branch when each client connected, so a limit set later never reached existing clients, against its own documentation.
+   - **Upstream bug fixed:** a tenant that `realmCallback` put under a non-long-term mechanism was never answered over UDP. Its unauthenticated requests all took the stateless-challenge path, which returned without a reply; now that path creates a client for it.
+   - **Left for later phases:** the TCP relay (Phase 5) and the stream, DTLS and WebSocket transports (Phases 4 and 6). For now `listen` reports those transports as an error.
 4. **TCP, TLS and WebSocket listeners**: stream framing, ChannelData padding (RFC 8656 §12.5), `handshakeTimeout`, `maxConnections`, hook backpressure.
 5. **RFC 6062 TCP relay**: Connect, ConnectionBind, ConnectionAttempt, `allowTcpRelay`, `maxTcpConnectionsPerAllocation`.
 6. **DTLS transport** (RFC 7350), including STUN/DTLS on one shared UDP socket (RFC 7983). Decide then whether to reuse dart-webrtc's DTLS through a path dependency (no source changes) or a dedicated DTLS package.

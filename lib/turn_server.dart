@@ -3,6 +3,10 @@
 library;
 
 export 'src/events.dart';
+export 'src/net_util.dart';
 export 'src/peer_policy.dart';
+export 'src/server.dart';
 export 'src/session.dart';
+export 'src/socket.dart';
+export 'src/udp_buffers.dart';
 export 'src/wire.dart';
