@@ -1,0 +1,17 @@
+name: turn_server
+description: >
+  A pure-Dart port of turn-server (https://github.com/colocohen/turn-server):
+  STUN/TURN server and client and an ICE agent.
+publish_to: none
+version: 0.0.1
+
+environment:
+  sdk: ^3.6.2
+
+dependencies:
+  crypto: ^3.0.8
+  unorm_dart: ^0.3.0
+
+dev_dependencies:
+  lints: ^5.0.0
+  test: ^1.24.0
