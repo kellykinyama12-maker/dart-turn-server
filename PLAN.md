@@ -71,7 +71,23 @@ client and ICE agent.
      - `maxDataSize` is checked by one hook that reads the live value. The JS picked a branch when each client connected, so a limit set later never reached existing clients, against its own documentation.
    - **Upstream bug fixed:** a tenant that `realmCallback` put under a non-long-term mechanism was never answered over UDP. Its unauthenticated requests all took the stateless-challenge path, which returned without a reply; now that path creates a client for it.
    - **Left for later phases:** the TCP relay (Phase 5) and the stream, DTLS and WebSocket transports (Phases 4 and 6). For now `listen` reports those transports as an error.
-4. **TCP, TLS and WebSocket listeners**: stream framing, ChannelData padding (RFC 8656 §12.5), `handshakeTimeout`, `maxConnections`, hook backpressure.
+4. **TCP, TLS and WebSocket listeners** ✅ (the stream half of `server.js` and `socket.js`): `server_stream.dart`, `stream_io.dart`, `raw_socket.dart`.
+   - **Listeners:** TCP, TLS (ALPN `stun.turn` / `stun.nat-discovery`) and WebSocket (ws, wss) on sockets of our own. `handleTcpConnection`, `handleSecureConnection`, `handleStream` and `handleWebSocket` take connections accepted elsewhere (port sharing).
+   - **Admission:** the same as UDP (`accept`, `realmCallback`, `maxConnections`, draining). A stream stays paused while `accept` decides; WebSocket frames are held, up to 32.
+   - **Framing:** self-delimiting STUN and ChannelData padded to 4 (RFC 8489 §6.2.2, RFC 8656 §12.5). Bad framing closes the connection on the server; the client resynchronises.
+   - **Backpressure:** relayed media past 256 KB queued on a stream client is dropped (`stats.relayDropped`); STUN responses always go out.
+   - **Handshakes:** a TLS or WebSocket connection counts against `maxConnections` during its handshake and has `handshakeTimeout` to finish (TLS and the Upgrade together for wss). A stream client with no allocation is closed after `unallocatedTimeout` of quiet.
+   - **Client:** `TurnSocket` over tcp, tls (`ca`, `rejectUnauthorized`, ALPN), ws and wss.
+   - **Tests:** 39 tests: framing and the writer as units, then each transport end to end on loopback, with a self-signed test certificate in `test/fixtures`. Mutation-checked: 35 mutants, 8 survivors. Seven got tests. One is equivalent: the adapter's paused-read guard is a backstop, since pausing already switches reading off.
+   - **Port notes:**
+     - **No SNICallback**, because dart:io has no per-name certificate selection. `contextFor(TlsConnectionInfo)` picks a `SecurityContext` per connection by its local and remote address instead. That covers `turns:<ip>`, where a client sends no SNI (RFC 6066 §3), which was the point of passing connection info to the JS SNICallback.
+     - **ALPN lives on the context** (`setAlpnProtocols(.., true)`): `SecureSocket.secureServer`'s `supportedProtocols` is ignored server-side. Contexts built from `cert`/`key` get it; a caller's own context brings its own. A client offering no common protocol still connects.
+     - **Handshakes run on a `RawSocket`.** `SecureSocket.secureServer` detaches the socket it's given, after which nothing can close it, so a silent client would outlive `handshakeTimeout`. `raw_socket.dart` wraps the resulting `RawSecureSocket` as a `Socket` for the stream code and for `HttpServer`.
+     - **A dart:io quirk:** a failed key load leaves a BoringSSL error that makes the next, valid, load fail once. Contexts are built a second time on a `TlsException`.
+     - **No `unshift` in Dart.** `handleTcpConnection(socket)` takes an untouched socket; a caller that has already read bytes passes the rest to `handleStream` with `withHead`.
+     - **ws / wss use dart:io's `HttpServer` and `WebSocket`** in place of quico. The `wsServer` option is replaced by `handleWebSocket(ws, source)`.
+     - **`stop()` also closes stream connections.** Node's `server.close()` left them open, with their clients already closed.
+     - **The Session copies the client's FINGERPRINT use** into its responses, as upstream and coturn do. The client leaves FINGERPRINT out over TLS and wss.
 5. **RFC 6062 TCP relay**: Connect, ConnectionBind, ConnectionAttempt, `allowTcpRelay`, `maxTcpConnectionsPerAllocation`.
 6. **DTLS transport** (RFC 7350), including STUN/DTLS on one shared UDP socket (RFC 7983). Decide then whether to reuse dart-webrtc's DTLS through a path dependency (no source changes) or a dedicated DTLS package.
 7. **Client**:

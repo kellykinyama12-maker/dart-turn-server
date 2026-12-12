@@ -14,10 +14,14 @@ import 'package:clock/clock.dart';
 import 'events.dart';
 import 'net_util.dart';
 import 'peer_policy.dart';
+import 'raw_socket.dart';
 import 'session.dart';
 import 'socket.dart';
+import 'stream_io.dart';
 import 'udp_buffers.dart';
 import 'wire.dart';
+
+part 'server_stream.dart';
 
 // ------------------------------------------------------------- config --
 
@@ -40,13 +44,36 @@ class ListenConfig {
   final bool reuseAddr;
   final Object? socketBufferSize;
 
+  /// tls / wss: the certificate chain and key - PEM text, bytes, or a file
+  /// path - falling back to [ServerOptions.tls].
+  final Object? cert;
+  final Object? key;
+
+  /// tls / wss: a ready context, or one chosen per connection (in place of
+  /// an SNICallback: a client of `turns:<ip>` sends no SNI, so the local
+  /// address is what picks the certificate).
+  final SecurityContext? securityContext;
+  final SecurityContext? Function(TlsConnectionInfo info)? contextFor;
+
+  /// tls: ALPN (RFC 7443). Default stun.turn, stun.nat-discovery.
+  final List<String>? alpnProtocols;
+
+  /// ws / wss: the upgrade path; null takes any.
+  final String? path;
+
   const ListenConfig(
       {this.transport,
       this.address,
       this.port,
       this.perAddress,
       this.reuseAddr = false,
-      this.socketBufferSize});
+      this.socketBufferSize,
+      this.cert,
+      this.key,
+      this.securityContext,
+      this.contextFor,
+      this.alpnProtocols,
+      this.path});
 
   ListenConfig copyWith({String? transport, String? address}) => ListenConfig(
       transport: transport ?? this.transport,
@@ -54,7 +81,48 @@ class ListenConfig {
       port: port,
       perAddress: perAddress,
       reuseAddr: reuseAddr,
-      socketBufferSize: socketBufferSize);
+      socketBufferSize: socketBufferSize,
+      cert: cert,
+      key: key,
+      securityContext: securityContext,
+      contextFor: contextFor,
+      alpnProtocols: alpnProtocols,
+      path: path);
+}
+
+/// Server-wide TLS material, for every tls / wss endpoint that doesn't
+/// bring its own.
+class TlsOptions {
+  final Object? cert;
+  final Object? key;
+  final SecurityContext? securityContext;
+  final SecurityContext? Function(TlsConnectionInfo info)? contextFor;
+  const TlsOptions(
+      {this.cert, this.key, this.securityContext, this.contextFor});
+}
+
+/// The connection a TLS context is chosen for.
+class TlsConnectionInfo {
+  final String transport;
+  final StunAddress local;
+  final StunAddress remote;
+  TlsConnectionInfo(this.transport, this.local, this.remote);
+}
+
+/// A byte-stream connection handed to the server ([TurnServer.handleStream]):
+/// TURN over a socket accepted, or TLS terminated, elsewhere.
+class StreamConnection {
+  /// Single-subscription; the server listens and pauses it while the
+  /// 'accept' hook decides.
+  final Stream<List<int>> input;
+  final IOSink output;
+  final StunAddress remote;
+  final StunAddress? local;
+
+  /// Tear down at once.
+  final void Function() destroy;
+  StreamConnection(this.input, this.output, this.remote, this.destroy,
+      {this.local});
 }
 
 class RelayOptions {
@@ -172,6 +240,9 @@ class ServerStats {
   int packetsRelayed = 0;
   int bytesRelayed = 0;
 
+  /// Relayed media dropped for a stream client that couldn't keep up.
+  int relayDropped = 0;
+
   ServerStats copy() => ServerStats()
     ..totalConnections = totalConnections
     ..activeConnections = activeConnections
@@ -179,13 +250,15 @@ class ServerStats {
     ..activeAllocations = activeAllocations
     ..authFailures = authFailures
     ..packetsRelayed = packetsRelayed
-    ..bytesRelayed = bytesRelayed;
+    ..bytesRelayed = bytesRelayed
+    ..relayDropped = relayDropped;
 }
 
 class ServerOptions {
   final List<ListenConfig> listen;
   final RelayOptions relay;
   final AuthOptions auth;
+  final TlsOptions? tls;
   final String? software;
   final RealmCallback? realmCallback;
   final RelayCallback? relayCallback;
@@ -234,6 +307,7 @@ class ServerOptions {
     this.listen = const [],
     this.relay = const RelayOptions(),
     this.auth = const AuthOptions(),
+    this.tls,
     this.software,
     this.realmCallback,
     this.relayCallback,
@@ -301,6 +375,10 @@ class ServerContext {
   int idleTimeout;
   int unallocatedTimeout;
   int handshakeTimeout;
+
+  /// TLS / WebSocket connections not yet through their handshake: they count
+  /// against maxConnections too.
+  int pendingHandshakes = 0;
   int hookTimeout;
 
   /// 5-tuples with an 'accept' decision in flight: further datagrams are
@@ -367,8 +445,10 @@ typedef _SendFn = void Function(Uint8List out, InternetAddress addr, int port,
 
 class _Listener {
   final String type;
-  final RawDatagramSocket socket;
-  _Listener(this.type, this.socket);
+  final String address;
+  final int port;
+  final void Function() close;
+  _Listener(this.type, this.address, this.port, this.close);
 }
 
 /// Re-armable idle timer: fires [ms] after the last [refresh].
@@ -405,6 +485,12 @@ class TurnServer {
   final _listeners = <_Listener>[];
   final _idle = <String, _Idle>{};
   final _quotaIp = Expando<String>();
+  final TlsOptions? _tls;
+
+  // Stream connections, accepted or still in their handshake: torn down by
+  // stop().
+  final _streams = <void Function()>{};
+  var _wsSeq = 0;
 
   // Source ports of the UDP keys in the client table - a pre-filter for
   // hasClient(), which a shared-port demuxer calls for many packets.
@@ -421,6 +507,7 @@ class TurnServer {
   TurnServer([ServerOptions options = const ServerOptions()])
       : context = ServerContext(options),
         _listenConfig = [...options.listen],
+        _tls = options.tls,
         _listInterfaces = options.listInterfaces ?? systemInterfaces,
         _ext = options.socket,
         _ext6 = options.socket6 {
@@ -533,7 +620,7 @@ class TurnServer {
 
   bool _isListenerPort(int port) {
     for (final l in _listeners) {
-      if (l.socket.port == port) return true;
+      if (l.port == port) return true;
     }
     return false;
   }
@@ -1146,7 +1233,7 @@ class TurnServer {
         _ev.emit('error', [ListenError('udp', address, port, e)]);
       }
     });
-    _listeners.add(_Listener('udp', udp));
+    _listeners.add(_Listener('udp', local.ip, local.port, udp.close));
     _ev.emit('listening', [ListeningInfo('udp', local.ip, local.port)]);
   }
 
@@ -1180,11 +1267,16 @@ class TurnServer {
           starts
               .add(_startUdp(addrs.length > 1 ? lc.copyWith(address: a) : lc));
         }
-      } else if (const ['tcp', 'tls', 'ws', 'wss', 'dtls']
-          .contains(transport)) {
+      } else if (transport == 'tcp') {
+        starts.add(_startTcp(lc));
+      } else if (transport == 'tls') {
+        starts.add(_startTls(lc));
+      } else if (transport == 'ws' || transport == 'wss') {
+        starts.add(_startWs(lc, transport));
+      } else if (transport == 'dtls') {
         _ev.emit('error', [
-          ListenError(transport, lc.address ?? '0.0.0.0', lc.port ?? 3478,
-              UnsupportedError('transport $transport: a later phase'))
+          ListenError(transport, lc.address ?? '0.0.0.0', lc.port ?? 5349,
+              UnsupportedError('transport dtls: a later phase'))
         ]);
       } else {
         _ev.emit('error', [ArgumentError('Unknown transport: $transport')]);
@@ -1225,10 +1317,8 @@ class TurnServer {
   }
 
   /// The bound address of each listener.
-  List<ListeningInfo> get addresses => [
-        for (final l in _listeners)
-          ListeningInfo(l.type, ipText(l.socket.address), l.socket.port)
-      ];
+  List<ListeningInfo> get addresses =>
+      [for (final l in _listeners) ListeningInfo(l.type, l.address, l.port)];
 
   /// Graceful shutdown: no new clients; stop once the existing ones are
   /// gone, or after [timeout].
@@ -1270,9 +1360,13 @@ class TurnServer {
     }
     context.relayReservations.clear();
     for (final l in _listeners) {
-      l.socket.close();
+      l.close();
     }
     _listeners.clear();
+    for (final d in List.of(_streams)) {
+      d();
+    }
+    _streams.clear();
     _ev.emit('close');
   }
 

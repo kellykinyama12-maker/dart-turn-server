@@ -16,6 +16,7 @@ import 'dart:typed_data';
 import 'events.dart';
 import 'net_util.dart';
 import 'session.dart';
+import 'stream_io.dart';
 import 'udp_buffers.dart';
 import 'wire.dart';
 
@@ -316,6 +317,18 @@ class TurnSocketOptions {
 
   // Client side.
   final String? server;
+
+  /// tls / wss: trusted roots (PEM text, bytes or a path) instead of the
+  /// system's; and whether the server's certificate is checked at all.
+  final Object? ca;
+  final bool rejectUnauthorized;
+
+  /// tls: ALPN protocols to offer (RFC 7443: stun.turn).
+  final List<String>? alpnProtocols;
+
+  /// ws / wss: the path (default /), or the whole URL.
+  final String? wsPath;
+  final String? wsUrl;
   final int port;
 
   const TurnSocketOptions({
@@ -362,6 +375,11 @@ class TurnSocketOptions {
     this.socketBufferSize,
     this.listInterfaces,
     this.server,
+    this.ca,
+    this.rejectUnauthorized = true,
+    this.alpnProtocols,
+    this.wsPath,
+    this.wsUrl,
     this.port = 3478,
   });
 }
@@ -386,6 +404,9 @@ class TurnSocket {
   // Client side.
   final String _transportType;
   RawDatagramSocket? _udp;
+  Socket? _stream;
+  StreamWriter? _writer;
+  WebSocket? _ws;
   InternetAddress? _serverAddr;
 
   TurnSocket([this.options = const TurnSocketOptions()])
@@ -861,13 +882,38 @@ class TurnSocket {
 
   // ------------------------------------------------------ client side --
 
-  /// Client: open the transport to the TURN server.
+  /// Client: open the transport to the TURN server - udp, tcp, tls, ws or
+  /// wss. Throws if it can't be opened.
   Future<void> connect() async {
     if (isServer) return;
-    if (_transportType != 'udp') {
-      throw UnsupportedError('transport $_transportType: a later phase');
-    }
     final host = options.server ?? '127.0.0.1';
+    switch (_transportType) {
+      case 'udp':
+        await _connectUdp(host);
+      case 'tcp':
+        _attachStream(await Socket.connect(host, options.port));
+      case 'tls':
+        _attachStream(await SecureSocket.connect(host, options.port,
+            context: _clientContext(),
+            onBadCertificate: options.rejectUnauthorized ? null : (_) => true,
+            supportedProtocols: options.alpnProtocols));
+      case 'ws' || 'wss':
+        await _connectWs(host);
+      default:
+        throw UnsupportedError('transport $_transportType');
+    }
+    if (_destroyed) return;
+    _ev.emit('connect');
+  }
+
+  SecurityContext? _clientContext() {
+    final ca = loadPem(options.ca);
+    if (ca == null) return null;
+    return SecurityContext(withTrustedRoots: false)
+      ..setTrustedCertificatesBytes(ca);
+  }
+
+  Future<void> _connectUdp(String host) async {
     final v6 = host.contains(':');
     _serverAddr = InternetAddress.tryParse(host) ??
         (await InternetAddress.lookup(host,
@@ -884,37 +930,88 @@ class TurnSocket {
       return;
     }
     _udp = udp;
-    udp.listen(
-        (e) {
-          if (e != RawSocketEvent.read) return;
-          Datagram? d;
-          while (!_destroyed && (d = udp.receive()) != null) {
-            session.message(d!.data);
-          }
-        },
-        onError: (Object err) => _ev.emit('error', [err]),
-        onDone: () {
-          if (!_destroyed) _ev.emit('close');
-        });
-    _ev.emit('connect');
+    udp.listen((e) {
+      if (e != RawSocketEvent.read) return;
+      Datagram? d;
+      while (!_destroyed && (d = udp.receive()) != null) {
+        session.message(d!.data);
+      }
+    }, onError: (Object err) => _ev.emit('error', [err]), onDone: close);
   }
 
-  /// The client's local transport address (after [connect]).
+  // TCP / TLS: STUN is self-delimiting on a stream (RFC 8489 §6.2.2) - no
+  // length prefix - and ChannelData is padded to 4 (RFC 8656 §12.5).
+  void _attachStream(Socket s) {
+    if (_destroyed) {
+      s.destroy();
+      return;
+    }
+    // Every request and ChannelData frame is a small write: with Nagle on,
+    // each would wait for the previous one's ACK.
+    try {
+      s.setOption(SocketOption.tcpNoDelay, true);
+    } catch (_) {}
+    _stream = s;
+    _writer = StreamWriter(s, onError: (e) => _ev.emit('error', [e]));
+    final framer = StreamFramer(resync: true);
+    s.listen((chunk) {
+      if (!_destroyed) framer.add(chunk, session.message);
+    }, onError: (Object e) {
+      if (!_destroyed) _ev.emit('error', [e]);
+    }, onDone: close);
+  }
+
+  Future<void> _connectWs(String host) async {
+    final scheme = _transportType;
+    final hostPart = host.contains(':') ? '[$host]' : host;
+    final url = options.wsUrl ??
+        '$scheme://$hostPart:${options.port}${options.wsPath ?? '/'}';
+    final http = HttpClient(context: _clientContext());
+    if (!options.rejectUnauthorized) {
+      http.badCertificateCallback = (_, __, ___) => true;
+    }
+    final ws = await WebSocket.connect(url, customClient: http);
+    if (_destroyed) {
+      ws.close();
+      return;
+    }
+    _ws = ws;
+    // The WebSocket delimits messages: each one is one frame.
+    ws.listen((m) {
+      if (_destroyed || m is! List<int>) return;
+      session.message(m is Uint8List ? m : Uint8List.fromList(m));
+    }, onError: (Object e) {
+      if (!_destroyed) _ev.emit('error', [e]);
+    }, onDone: close);
+  }
+
+  /// The client's local transport address (after [connect]; null over a
+  /// WebSocket).
   StunAddress? get localAddress {
     final u = _udp;
-    return u == null ? null : StunAddress(ipText(u.address), u.port);
+    if (u != null) return StunAddress(ipText(u.address), u.port);
+    final s = _stream;
+    if (s != null) return StunAddress(ipText(s.address), s.port);
+    return null;
   }
+
+  String get transportType => _transportType;
 
   void _sendToServer(Uint8List buf) {
-    final u = _udp;
-    if (u == null || _destroyed) return;
-    try {
-      u.send(buf, _serverAddr!, options.port);
-    } catch (e) {
-      _ev.emit('error', [e]);
+    if (_destroyed) return;
+    final u = _udp, w = _writer, ws = _ws;
+    if (u != null) {
+      try {
+        u.send(buf, _serverAddr!, options.port);
+      } catch (e) {
+        _ev.emit('error', [e]);
+      }
+    } else if (w != null) {
+      w.add(padChannelDataForStream(buf));
+    } else if (ws != null && ws.readyState == WebSocket.open) {
+      ws.add(buf);
     }
   }
-
   // ------------------------------------------------------------- close --
 
   void close() {
@@ -933,6 +1030,13 @@ class TurnSocket {
     }
     _udp?.close();
     _udp = null;
+    // What is queued is written, then FIN.
+    final s = _stream;
+    _writer?.close().whenComplete(() => s?.destroy());
+    _writer = null;
+    _stream = null;
+    _ws?.close(1000);
+    _ws = null;
     _ev.emit('close');
   }
 
