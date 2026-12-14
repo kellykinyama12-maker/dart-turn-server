@@ -14,6 +14,8 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
+import 'package:crypto/crypto.dart' as crypto;
+import 'package:pure_dart_webrtc/dtls.dart';
 
 import 'events.dart';
 import 'net_util.dart';
@@ -209,6 +211,7 @@ class _UdpRelay {
   void Function(Object err)? onError;
   StreamSubscription<RawSocketEvent>? _sub;
   bool closed = false;
+  late final DatagramSender _out = DatagramSender(sock);
 
   _UdpRelay(this.sock) {
     _sub = sock.listen((e) {
@@ -228,16 +231,13 @@ class _UdpRelay {
   void send(Uint8List data, StunAddress peer, void Function(Object) onErr) {
     final addr = InternetAddress.tryParse(peer.ip);
     if (addr == null) return;
-    try {
-      sock.send(data, addr, peer.port);
-    } catch (e) {
-      onErr(e);
-    }
+    _out.send(data, addr, peer.port, onErr);
   }
 
   void close() {
     if (closed) return;
     closed = true;
+    _out.close();
     _sub?.cancel();
     sock.close();
   }
@@ -427,6 +427,11 @@ class TurnSocketOptions {
   /// tls: ALPN protocols to offer (RFC 7443: stun.turn).
   final List<String>? alpnProtocols;
 
+  /// dtls: the SHA-256 fingerprint of the server's certificate (hex, colons
+  /// optional). The DTLS stack checks no certificate chain, so with
+  /// [rejectUnauthorized] (the default) a dtls connection needs this pin.
+  final String? serverFingerprint;
+
   /// ws / wss: the path (default /), or the whole URL.
   final String? wsPath;
   final String? wsUrl;
@@ -478,6 +483,7 @@ class TurnSocketOptions {
     this.server,
     this.ca,
     this.rejectUnauthorized = true,
+    this.serverFingerprint,
     this.alpnProtocols,
     this.wsPath,
     this.wsUrl,
@@ -515,9 +521,11 @@ class TurnSocket {
   // Client side.
   final String _transportType;
   RawDatagramSocket? _udp;
+  DatagramSender? _udpOut;
   Socket? _stream;
   StreamWriter? _writer;
   WebSocket? _ws;
+  DtlsClient? _dtls;
   InternetAddress? _serverAddr;
 
   TurnSocket([this.options = const TurnSocketOptions()])
@@ -1393,6 +1401,8 @@ class TurnSocket {
             supportedProtocols: options.alpnProtocols));
       case 'ws' || 'wss':
         await _connectWs(host);
+      case 'dtls':
+        await _connectDtls(host);
       default:
         throw UnsupportedError('transport $_transportType');
     }
@@ -1424,6 +1434,7 @@ class TurnSocket {
       return;
     }
     _udp = udp;
+    _udpOut = DatagramSender(udp);
     udp.listen((e) {
       if (e != RawSocketEvent.read) return;
       Datagram? d;
@@ -1478,6 +1489,52 @@ class TurnSocket {
     });
   }
 
+  // DTLS (RFC 7350): one record per STUN message or ChannelData, no
+  // framing (as UDP); STUN still retransmits (only the handshake does).
+  Future<void> _connectDtls(String host) async {
+    final pin = options.serverFingerprint;
+    if (pin == null && options.rejectUnauthorized) {
+      throw const HandshakeException('dtls: the server certificate cannot '
+          'be verified; pin it with serverFingerprint, or pass '
+          'rejectUnauthorized: false');
+    }
+    final addr = InternetAddress.tryParse(host) ??
+        (await InternetAddress.lookup(host)).first;
+    final d = DtlsClient(addr, options.port);
+    d.onApplicationData = (data) {
+      if (!_destroyed) session.message(data);
+    };
+    try {
+      await d.connect();
+    } catch (e) {
+      throw HandshakeException('dtls: $e');
+    }
+    if (pin != null) {
+      final got = crypto.sha256.convert(d.serverCertificate ?? const []).bytes;
+      if (!_sameFingerprint(pin, got)) {
+        await d.close();
+        throw const HandshakeException(
+            'dtls: the server certificate does not match serverFingerprint');
+      }
+    }
+    if (_destroyed) {
+      await d.close();
+      return;
+    }
+    _dtls = d;
+  }
+
+  static bool _sameFingerprint(String pin, List<int> got) {
+    final hex = pin.replaceAll(':', '');
+    if (hex.length != got.length * 2) return false;
+    for (var i = 0; i < got.length; i++) {
+      if (int.tryParse(hex.substring(2 * i, 2 * i + 2), radix: 16) != got[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   Future<void> _connectWs(String host) async {
     final scheme = _transportType;
     final hostPart = host.contains(':') ? '[$host]' : host;
@@ -1516,17 +1573,18 @@ class TurnSocket {
 
   void _sendToServer(Uint8List buf) {
     if (_destroyed) return;
-    final u = _udp, w = _writer, ws = _ws;
+    final u = _udp, w = _writer, ws = _ws, d = _dtls;
     if (u != null) {
-      try {
-        u.send(buf, _serverAddr!, options.port);
-      } catch (e) {
-        _ev.emit('error', [e]);
-      }
+      _udpOut!
+          .send(buf, _serverAddr!, options.port, (e) => _ev.emit('error', [e]));
     } else if (w != null) {
       w.add(padChannelDataForStream(buf));
     } else if (ws != null && ws.readyState == WebSocket.open) {
       ws.add(buf);
+    } else if (d != null) {
+      d.sendApplicationData(buf).catchError((Object e) {
+        if (!_destroyed) _ev.emit('error', [e]);
+      });
     }
   }
   // ------------------------------------------------------------- close --
@@ -1545,6 +1603,8 @@ class TurnSocket {
       }
       _reservations.clear();
     }
+    _udpOut?.close();
+    _udpOut = null;
     _udp?.close();
     _udp = null;
     // What is queued is written, then FIN.
@@ -1554,6 +1614,8 @@ class TurnSocket {
     _stream = null;
     _ws?.close(1000);
     _ws = null;
+    _dtls?.close();
+    _dtls = null;
     _ev.emit('close');
   }
 

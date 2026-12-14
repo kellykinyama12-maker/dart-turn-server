@@ -10,6 +10,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:clock/clock.dart';
+import 'package:pure_dart_webrtc/dtls.dart';
 
 import 'events.dart';
 import 'net_util.dart';
@@ -21,6 +22,7 @@ import 'stream_io.dart';
 import 'udp_buffers.dart';
 import 'wire.dart';
 
+part 'server_dtls.dart';
 part 'server_stream.dart';
 
 // ------------------------------------------------------------- config --
@@ -259,6 +261,9 @@ class ServerOptions {
   final RelayOptions relay;
   final AuthOptions auth;
   final TlsOptions? tls;
+
+  /// DTLS on the external [socket] / [socket6] (RFC 7983 demux).
+  final DtlsOptions? dtls;
   final String? software;
   final RealmCallback? realmCallback;
   final RelayCallback? relayCallback;
@@ -308,6 +313,7 @@ class ServerOptions {
     this.relay = const RelayOptions(),
     this.auth = const AuthOptions(),
     this.tls,
+    this.dtls,
     this.software,
     this.realmCallback,
     this.relayCallback,
@@ -490,6 +496,12 @@ class TurnServer {
   // Stream connections, accepted or still in their handshake: torn down by
   // stop().
   final _streams = <void Function()>{};
+  final _senders = <DatagramSender>[];
+  final _dtlsConns = <String, _DtlsConn>{};
+  final _dtlsPortRefs = <int, int>{};
+  EcdsaCert? _dtlsShared;
+  DatagramSender? _extDtls;
+  DatagramSender? _extDtls6;
   var _wsSeq = 0;
 
   // Source ports of the UDP keys in the client table - a pre-filter for
@@ -531,6 +543,16 @@ class TurnServer {
     if (e6 != null) {
       _extLocal6 = StunAddress(ipText(e6.address), e6.port);
       _extSend6 = _sendVia(e6);
+    }
+    if (options.dtls != null && (e4 != null || e6 != null)) {
+      // A broken certificate fails here, not at the first client.
+      _dtlsShared = _dtlsCert(options.dtls!.cert, options.dtls!.key);
+      if (_dtlsShared == null) {
+        throw ArgumentError('shared-socket DTLS requires a P-256 cert and key '
+            '(in ServerOptions.dtls or ServerOptions.tls)');
+      }
+      if (e4 != null) _senders.add(_extDtls = DatagramSender(e4));
+      if (e6 != null) _senders.add(_extDtls6 = DatagramSender(e6));
     }
     _refreshIfaces();
   }
@@ -1185,19 +1207,18 @@ class TurnServer {
     });
   }
 
-  _SendFn _sendVia(RawDatagramSocket sock) =>
-      (Uint8List out, InternetAddress addr, int port,
-          [void Function(Object err)? onErr]) {
-        try {
-          sock.send(out, addr, port);
-        } catch (e) {
-          if (onErr != null) {
-            onErr(e);
-          } else {
-            _clientError(e, 'udp', StunAddress(ipText(addr), port));
-          }
-        }
-      };
+  _SendFn _sendVia(RawDatagramSocket sock) {
+    final out = DatagramSender(sock);
+    _senders.add(out);
+    return (Uint8List b, InternetAddress addr, int port,
+            [void Function(Object err)? onErr]) =>
+        out.send(
+            b,
+            addr,
+            port,
+            onErr ??
+                (e) => _clientError(e, 'udp', StunAddress(ipText(addr), port)));
+  }
 
   // ----------------------------------------------------- UDP listener --
 
@@ -1274,10 +1295,11 @@ class TurnServer {
       } else if (transport == 'ws' || transport == 'wss') {
         starts.add(_startWs(lc, transport));
       } else if (transport == 'dtls') {
-        _ev.emit('error', [
-          ListenError(transport, lc.address ?? '0.0.0.0', lc.port ?? 5349,
-              UnsupportedError('transport dtls: a later phase'))
-        ]);
+        final addrs = await _datagramAddresses(lc);
+        for (final a in addrs) {
+          starts
+              .add(_startDtls(addrs.length > 1 ? lc.copyWith(address: a) : lc));
+        }
       } else {
         _ev.emit('error', [ArgumentError('Unknown transport: $transport')]);
       }
@@ -1363,6 +1385,10 @@ class TurnServer {
       l.close();
     }
     _listeners.clear();
+    for (final s in _senders) {
+      s.close();
+    }
+    _senders.clear();
     for (final d in List.of(_streams)) {
       d();
     }
@@ -1399,6 +1425,12 @@ class TurnServer {
     if (local == null || send == null) return;
     final addr = InternetAddress.tryParse(address);
     if (addr == null) return;
+    // RFC 7983: a DTLS record's first byte is 20-63.
+    final cert = _dtlsShared;
+    if (cert != null && msg.isNotEmpty && msg[0] >= 20 && msg[0] <= 63) {
+      _dtlsDatagram(msg, addr, port, local, (v6 ? _extDtls6 : _extDtls)!, cert);
+      return;
+    }
     _processUdpPacket(msg, addr, ipText(addr), port, send, local);
   }
 
@@ -1409,9 +1441,11 @@ class TurnServer {
     if (context.destroyed) return false;
     final local = address.contains(':') ? _extLocal6 : _extLocal;
     if (local == null) return false;
-    if (!_udpPortRefs.containsKey(port)) return false;
-    return context.clients
-        .containsKey(_udpKey(address, port, local.ip, local.port));
+    if (!_udpPortRefs.containsKey(port) && !_dtlsPortRefs.containsKey(port)) {
+      return false;
+    }
+    final key = _udpKey(address, port, local.ip, local.port);
+    return context.clients.containsKey(key) || _dtlsConns.containsKey(key);
   }
 
   // ------------------------------------------------------------- API --

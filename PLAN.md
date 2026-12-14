@@ -29,7 +29,7 @@ client and ICE agent.
 | `src/session.js` (2418) | `lib/src/session.dart` + `lib/src/events.dart` | 2 ✅ |
 | `src/server.js` (2501) | `lib/src/server.dart` (+ `net_util.dart`) | 3 ✅ (UDP), 4–6 |
 | `src/socket.js` (1709) | `lib/src/socket.dart` (`TurnSocket`) | 3 ✅ (UDP), 4–6 |
-| `index.js` (256), `index.d.ts` | `lib/src/client.dart` (`resolveUri`, `connectUri`, `getPublicIP`, `detectNAT`), `lib/turn_server.dart` | 7 ✅ (DTLS: 6) |
+| `index.js` (256), `index.d.ts` | `lib/src/client.dart` (`resolveUri`, `connectUri`, `getPublicIP`, `detectNAT`), `lib/turn_server.dart` | 7 ✅ |
 | `src/ice_candidate.js` (507) | `lib/src/ice/candidate.dart` | 8 ✅ |
 | `src/ice_agent.js` (4076) | `lib/src/ice/agent.dart` | 8 |
 | `src/ice_mdns.js` (294) | `lib/src/ice/mdns.dart` | 8 |
@@ -106,8 +106,31 @@ client and ICE agent.
      - A pending peer connection isn't read, so its closing isn't noticed until the bind timeout.
      - The RFC timers are top-level variables (`tcpRelayBindTimeout`, `tcpRelayConnectTimeout`, `tcpConnectRetryWait`) so tests can shorten them.
      - A data connection is handed over as `input` + `output` (the `Socket`), not a Node duplex.
-6. **DTLS transport** (RFC 7350), including STUN/DTLS on one shared UDP socket (RFC 7983). Decide then whether to reuse dart-webrtc's DTLS through a path dependency (no source changes) or a dedicated DTLS package.
-7. **Client** ✅ (`index.js`, ported in parallel by a helper agent; DTLS waits for Phase 6). `lib/src/client.dart`.
+6. **DTLS transport** ✅ (RFC 7350), on dart-webrtc's DTLS through a path dependency (`package:pure_dart_webrtc/dtls.dart`).
+   - **dart-webrtc W16** (commits `91f8d7d` and `4d95760`, additive), which closed the gaps TURN-over-DTLS needs:
+     - `DtlsSession.sendApplicationData`;
+     - `DtlsClient.onApplicationData` (after the handshake, in order, forged records dropped);
+     - `DtlsClient.serverCertificate`;
+     - `EcdsaCert.fromPem`;
+     - an IPv6 client;
+     - `DtlsServer` retrying sends that Windows refuses;
+     - a public `dtls.dart`.
+   - **Server:**
+     - a `dtls` listener (split per interface address like UDP), and DTLS on the external shared socket (`ServerOptions.dtls`; RFC 7983 first byte 20 to 63);
+     - one `DtlsSession` per 5-tuple, fed in order;
+     - only an epoch-0 handshake record starts one, after `accept` and `realmCallback`; datagrams are dropped while that decision is pending;
+     - a handshake counts against `maxConnections` and has `handshakeTimeout`;
+     - after it, the UDP idle rules apply;
+     - `hasClient` covers DTLS associations.
+   - **Client:** `TurnSocket` over `dtls` (STUN still retransmits; no FINGERPRINT). `connectUri` and `getPublicIP` accept dtls URIs.
+   - **All UDP sends** (listeners, relays, client, DTLS) go through `DatagramSender`. Windows refuses most back-to-back sends (`send` returns 0), and bursts used to lose datagrams silently; refused sends are now retried in order, with at most 4096 waiting before drops.
+   - **Tests:** 18 DTLS tests end to end, 4 sender tests, and 11 W16 tests in dart-webrtc. Mutation-checked: 24 mutants here, 11 survivors. Seven got tests, and one redundant `toLowerCase` was removed. Three are equivalent: the handshake timer's guard (that timer is cancelled on connect); feeding or sending on a closed association (nothing happens after close anyway); and first bytes 24 to 63, which no DTLS record uses and both paths drop. W16 had 12 mutants, 2 of them equivalent.
+   - **Deviations:**
+     - **Certificates:** only P-256 ECDSA with AES-128-GCM, DTLS 1.2, no ALPN (dart-webrtc's stack). An RSA certificate makes the listener an error.
+     - **The client verifies no certificate chain.** It needs `serverFingerprint` (SHA-256 of the server certificate) unless `rejectUnauthorized: false`. That is secure by default, where upstream checks against a CA.
+     - **No DTLS 1.3, and no `useCookies` switch:** dart-webrtc always sends a HelloVerifyRequest.
+     - **The DTLS client logs its handshake to stdout** (dart-webrtc behaviour); it should get a quiet switch there.
+7. **Client** ✅ (`index.js`, ported in parallel by a helper agent). `lib/src/client.dart`.
    - `resolveUri`: IP literals as they are; otherwise the best SRV record (lowest priority, then highest weight; `_turns._udp` for DTLS, RFC 7350), then an address lookup. A failed lookup keeps what is known.
    - `connectUri`: a connected `TurnSocket` for a URI or `host[:port]`. tls connects by name so the certificate is checked against it; ws and wss connect as written.
    - `getPublicIP`: a Binding with a timeout; transaction timeouts, error responses and socket errors all fail the future.
@@ -118,7 +141,6 @@ client and ICE agent.
      - dart:io has no SRV query, so the SRV resolver is injectable (`SrvLookup`). With none, the URI's own host and port are used, as the JS does when SRV fails.
      - A URI with an explicit port skips SRV (RFC 5928 §3); the JS asks anyway.
      - `detectNAT` also has a per-test timeout, so a run doesn't wait the full 39.5 s per test. An error response gives `unknown`; the JS had no handler and waited for the overall timeout.
-     - `getPublicIP` returns an `Unsupported` error for DTLS until Phase 6.
 8. **ICE agent**: candidates ✅, then the agent proper (full and lite modes, trickle, nomination, consent (RFC 7675), restart, role conflicts), mDNS, UPnP/NAT-PMP/PCP port mapping, TCP passive candidates (RFC 6544).
    - **Candidates** (`ice_candidate.js`, ported in parallel by a helper agent): `lib/src/ice/candidate.dart`. `IceCandidate`, the RFC 8445 priorities (pair priority exact to 2^63-2), foundations, RFC 8839 parse and format, validation, mDNS names.
      - **Tests:** 116 tests. Expected values were produced by running the JS module itself, and a one-off comparison against the JS on about 30,000 random lines matched on every result. Mutation-checked: 57 mutants, 3 survivors. One got a test, one is a weaker `hashCode`, and one was a check that can never fire, so it was removed.

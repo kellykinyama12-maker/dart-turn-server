@@ -44,11 +44,8 @@ class StunClientException implements Exception {
 }
 
 final _ipv4 = RegExp(r'^\d+\.\d+\.\d+\.\d+$');
-final _explicitPort =
-    RegExp(r'^[a-z]+:(?://)?(?:\[[^\]]*\]|[^/?:\[]+):\d+', caseSensitive: false);
-
-UnsupportedError _dtlsUnsupported() =>
-    UnsupportedError('the DTLS transport is not supported yet (a later phase)');
+final _explicitPort = RegExp(r'^[a-z]+:(?://)?(?:\[[^\]]*\]|[^/?:\[]+):\d+',
+    caseSensitive: false);
 
 /// `host`, `host:port`, `[v6]:port` or a bare IPv6 literal: what the JS
 /// accepts when the string isn't a STUN/TURN URI. Transport udp.
@@ -137,7 +134,9 @@ Future<StunUri> resolveUri(String uri,
 ///
 /// SRV and address resolution apply to udp and tcp. tls connects by name
 /// (the SRV target's, if any) so the certificate is checked against a name;
-/// ws/wss connect to the URI as written. DTLS throws [UnsupportedError].
+/// ws/wss connect to the URI as written. dtls takes SRV (`_turns._udp`)
+/// but no address rewrite, as the JS; it needs [serverFingerprint] unless
+/// [rejectUnauthorized] is false (see [TurnSocketOptions.serverFingerprint]).
 Future<TurnSocket> connectUri(
   String uri, {
   String? username,
@@ -146,6 +145,7 @@ Future<TurnSocket> connectUri(
   int? rto,
   Object? ca,
   bool rejectUnauthorized = true,
+  String? serverFingerprint,
   List<String>? alpnProtocols,
   String? wsPath,
   String? wsUrl,
@@ -157,12 +157,12 @@ Future<TurnSocket> connectUri(
   final fromUri = parseUri(uri);
   var target = fromUri ?? _bareAddress(uri);
   final transport = target.transport;
-  if (transport == 'dtls') throw _dtlsUnsupported();
 
   if (fromUri != null && !target.isWs && !_ipv4.hasMatch(target.host)) {
     target = await resolveUri(uri,
         srvLookup: srvLookup,
-        hostLookup: transport == 'tls' ? null : hostLookup);
+        hostLookup:
+            transport == 'tls' || transport == 'dtls' ? null : hostLookup);
   }
 
   final hasCreds =
@@ -176,9 +176,12 @@ Future<TurnSocket> connectUri(
     authMech: hasCreds ? 'long-term' : 'none',
     software: software,
     // STUN retransmits over unreliable transports only (RFC 8489 §6.2.1).
-    rto: transport == 'udp' ? ((rto == null || rto <= 0) ? 500 : rto) : null,
+    rto: transport == 'udp' || transport == 'dtls'
+        ? ((rto == null || rto <= 0) ? 500 : rto)
+        : null,
     ca: ca,
     rejectUnauthorized: rejectUnauthorized,
+    serverFingerprint: serverFingerprint,
     alpnProtocols: alpnProtocols,
     wsPath: wsPath,
     wsUrl: wsUrl,
@@ -211,14 +214,18 @@ Future<TurnSocket> connectUri(
 /// Binding transaction times out, a [StunClientException] on an error
 /// response, or the socket's own error.
 Future<StunAddress?> getPublicIP(String server,
-    {Duration timeout = const Duration(seconds: 5), int rto = 500}) {
+    {Duration timeout = const Duration(seconds: 5),
+    int rto = 500,
+    String? serverFingerprint,
+    bool rejectUnauthorized = true}) {
   final parsed = parseUri(server) ?? _bareAddress(server);
-  if (parsed.transport == 'dtls') return Future.error(_dtlsUnsupported());
   final socket = TurnSocket(TurnSocketOptions(
     server: parsed.host,
     port: parsed.port,
     transportType: parsed.transport,
-    rto: parsed.transport == 'udp' ? rto : null,
+    rto: parsed.transport == 'udp' || parsed.transport == 'dtls' ? rto : null,
+    serverFingerprint: serverFingerprint,
+    rejectUnauthorized: rejectUnauthorized,
   ));
   final done = Completer<StunAddress?>();
   Timer? timer;

@@ -59,6 +59,69 @@ void main() {
     });
   });
 
+  group('DatagramSender', () {
+    test('a refused send is retried, in order', () async {
+      final sock = _RefusingSocket(refuse: 3);
+      final s = DatagramSender(sock);
+      final errs = <Object>[];
+      for (var i = 0; i < 5; i++) {
+        s.send([i], InternetAddress.loopbackIPv4, 9, errs.add);
+      }
+      expect(sock.sent, isEmpty);
+      expect(s.queued, 5);
+      while (s.queued > 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 2));
+      }
+      expect(sock.sent, [
+        [0],
+        [1],
+        [2],
+        [3],
+        [4]
+      ]);
+      expect(errs, isEmpty);
+    });
+
+    test('past maxQueued datagrams are dropped and counted', () {
+      final sock = _RefusingSocket(refuse: 1000);
+      final s = DatagramSender(sock, maxQueued: 2);
+      for (var i = 0; i < 5; i++) {
+        s.send([i], InternetAddress.loopbackIPv4, 9);
+      }
+      expect(s.queued, 2);
+      expect(s.dropped, 3);
+      s.close();
+      expect(s.queued, 0);
+    });
+
+    test('a send that throws while retrying does not stall the rest', () async {
+      final sock = _RefusingSocket(refuse: 1, throwOnce: 1);
+      final s = DatagramSender(sock);
+      final errs = <Object>[];
+      for (var i = 0; i < 3; i++) {
+        s.send([i], InternetAddress.loopbackIPv4, 9, errs.add);
+      }
+      final end = DateTime.now().add(const Duration(seconds: 2));
+      while (s.queued > 0 && DateTime.now().isBefore(end)) {
+        await Future<void>.delayed(const Duration(milliseconds: 2));
+      }
+      expect(errs, hasLength(1));
+      expect(sock.sent, [
+        [1],
+        [2]
+      ]);
+    });
+
+    test('a send that throws goes to onError, not the next datagram', () {
+      final sock = _RefusingSocket(refuse: 0, throws: true);
+      final s = DatagramSender(sock);
+      final errs = <Object>[];
+      s.send([1], InternetAddress.loopbackIPv4, 9, errs.add);
+      expect(errs, hasLength(1));
+      expect(s.queued, 0);
+    });
+  });
+
   group('net helpers', () {
     test("Node's text forms and checks", () {
       expect(ipText(InternetAddress('::FFFF:1.2.3.4')), '::ffff:1.2.3.4');
@@ -142,4 +205,31 @@ void main() {
       expect(m.has(StunAttr.xorMappedAddress), isTrue);
     });
   });
+}
+
+class _RefusingSocket implements RawDatagramSocket {
+  int refuse;
+  final bool throws;
+  int throwOnce;
+  final sent = <List<int>>[];
+  _RefusingSocket(
+      {required this.refuse, this.throws = false, this.throwOnce = 0});
+
+  @override
+  int send(List<int> buffer, InternetAddress address, int port) {
+    if (throws) throw const SocketException('unreachable');
+    if (refuse > 0) {
+      refuse--;
+      return 0;
+    }
+    if (throwOnce > 0) {
+      throwOnce--;
+      throw const SocketException('reset');
+    }
+    sent.add(buffer);
+    return buffer.length;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation i) => super.noSuchMethod(i);
 }

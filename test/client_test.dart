@@ -45,8 +45,7 @@ class FakeDns {
   }
 }
 
-Future<Never> _neverCalled(String name) =>
-    fail('lookup of $name not expected');
+Future<Never> _neverCalled(String name) => fail('lookup of $name not expected');
 
 /// A STUN server faked on raw sockets: the primary address, the same IP on
 /// another port, and another IP (RFC 5780's OTHER-ADDRESS) - answering
@@ -303,14 +302,23 @@ void main() {
         final dns = FakeDns(hosts: {'example.org': '192.0.2.1'});
         final r = await resolveUri(uri,
             srvLookup: dns.lookupSrv, hostLookup: dns.lookupHost);
-        expect((r.host, r.port, r.transport, r.secure),
-            ('192.0.2.1', port, transport, secure),
-            reason: uri);
+        expect((
+          r.host,
+          r.port,
+          r.transport,
+          r.secure
+        ), (
+          '192.0.2.1',
+          port,
+          transport,
+          secure
+        ), reason: uri);
         expect(dns.hostQueries, ['example.org']);
       }
     });
 
-    test('the best SRV record: lowest priority, then highest weight, '
+    test(
+        'the best SRV record: lowest priority, then highest weight, '
         'then the first', () async {
       final dns = FakeDns(srv: {
         '_turn._udp.example.org': const [
@@ -329,13 +337,13 @@ void main() {
       expect(dns.hostQueries, ['c.example.org']);
     });
 
-    test('a lower priority wins over a higher weight; equal priority, '
+    test(
+        'a lower priority wins over a higher weight; equal priority, '
         'higher weight wins whatever the order', () async {
-      Future<int> best(List<SrvRecord> rs) async => (await resolveUri(
-              'turn:example.org',
-              srvLookup: (_) async => rs,
-              hostLookup: null))
-          .port;
+      Future<int> best(List<SrvRecord> rs) async =>
+          (await resolveUri('turn:example.org',
+                  srvLookup: (_) async => rs, hostLookup: null))
+              .port;
       expect(
           await best(const [
             SrvRecord('x', 1, priority: 1, weight: 0),
@@ -362,11 +370,11 @@ void main() {
           1);
     });
 
-    test('the SRV target is kept when it does not resolve; its trailing dot '
+    test(
+        'the SRV target is kept when it does not resolve; its trailing dot '
         'goes', () async {
       final r = await resolveUri('stun:example.org',
-          srvLookup: (_) async =>
-              const [SrvRecord('stun.example.org.', 19302)],
+          srvLookup: (_) async => const [SrvRecord('stun.example.org.', 19302)],
           hostLookup: (_) async => throw const SocketException('nope'));
       expect((r.host, r.port), ('stun.example.org', 19302));
     });
@@ -507,15 +515,16 @@ void main() {
       expect((await call(c, 'binding', () => c.binding())).$2, isNull);
     });
 
-    test('DTLS is a later phase', () async {
+    test('DTLS without a pinned certificate is refused before connecting',
+        () async {
       for (final uri in [
-        'turns:example.org?transport=udp',
-        'turn:example.org?transport=dtls',
+        'turns:127.0.0.1:9?transport=udp',
+        'turn:127.0.0.1:9?transport=dtls',
       ]) {
         await expectLater(
             connectUri(uri, srvLookup: _neverCalled, hostLookup: _neverCalled),
-            throwsA(isA<UnsupportedError>()
-                .having((e) => e.message, 'message', contains('DTLS'))));
+            throwsA(isA<HandshakeException>().having(
+                (e) => e.message, 'message', contains('serverFingerprint'))));
       }
     });
 
@@ -531,9 +540,15 @@ void main() {
       ]) {
         final c = keep(await connectUri(s,
             srvLookup: _neverCalled, hostLookup: _neverCalled));
-        expect((c.options.server, c.options.port, c.transportType),
-            (host, port, 'udp'),
-            reason: s);
+        expect((
+          c.options.server,
+          c.options.port,
+          c.transportType
+        ), (
+          host,
+          port,
+          'udp'
+        ), reason: s);
         expect(c.options.rto, 500);
       }
     });
@@ -582,8 +597,9 @@ void main() {
 
     test('over TCP: one request, no retransmission', () async {
       final s = await server([lc('tcp')]);
-      expect((await getPublicIP('stun:$lo:${portOf(s, 'tcp')}?transport=tcp'))!
-          .ip, lo);
+      expect(
+          (await getPublicIP('stun:$lo:${portOf(s, 'tcp')}?transport=tcp'))!.ip,
+          lo);
       final silent = await SilentTcp.open();
       closers.add(silent.close);
       await expectLater(
@@ -603,8 +619,7 @@ void main() {
       expect(sw.elapsedMilliseconds, lessThan(2000));
     });
 
-    test('MAPPED-ADDRESS from an RFC 3489 server; null with neither',
-        () async {
+    test('MAPPED-ADDRESS from an RFC 3489 server; null with neither', () async {
       final r = await responder();
       r
         ..xorMapped = false
@@ -649,8 +664,8 @@ void main() {
       final r = await responder();
       r.silent = true;
       final sw = Stopwatch()..start();
-      await expectLater(getPublicIP(r.uri, rto: 5),
-          throwsA(isA<TimeoutException>()));
+      await expectLater(
+          getPublicIP(r.uri, rto: 5), throwsA(isA<TimeoutException>()));
       // 79 × rto, well before the 5 s overall timeout.
       expect(sw.elapsedMilliseconds, lessThan(2500));
       expect(r.changes.length, 7);
@@ -662,8 +677,8 @@ void main() {
       final timers = <Timer>[];
       await runZoned(
           () => getPublicIP(r.uri, timeout: const Duration(seconds: 7)),
-          zoneSpecification: ZoneSpecification(
-              createTimer: (self, parent, zone, d, f) {
+          zoneSpecification:
+              ZoneSpecification(createTimer: (self, parent, zone, d, f) {
         final t = parent.createTimer(zone, d, f);
         if (d == const Duration(seconds: 7)) timers.add(t);
         return t;
@@ -680,13 +695,13 @@ void main() {
     });
 
     test('a name that does not resolve fails the future', () async {
-      await expectLater(getPublicIP('stun:256.256.256.256'),
-          throwsA(isA<SocketException>()));
+      await expectLater(
+          getPublicIP('stun:256.256.256.256'), throwsA(isA<SocketException>()));
     });
 
-    test('DTLS is a later phase', () async {
-      await expectLater(getPublicIP('stuns:example.org?transport=udp'),
-          throwsA(isA<UnsupportedError>()));
+    test('DTLS without a pinned certificate is refused', () async {
+      await expectLater(getPublicIP('stuns:127.0.0.1:9?transport=udp'),
+          throwsA(isA<HandshakeException>()));
     });
   });
 
@@ -802,7 +817,8 @@ void main() {
       expect(n.type, NatType.blocked);
     });
 
-    test('the defaults classify before the overall timeout (the JS gave '
+    test(
+        'the defaults classify before the overall timeout (the JS gave '
         '"timeout": its tests need 39.5 s each)', () async {
       final r = await responder();
       r
@@ -827,8 +843,8 @@ void main() {
     });
 
     test('a name that does not resolve fails the future', () async {
-      await expectLater(detectNAT('stun:256.256.256.256'),
-          throwsA(isA<SocketException>()));
+      await expectLater(
+          detectNAT('stun:256.256.256.256'), throwsA(isA<SocketException>()));
     });
   });
 }

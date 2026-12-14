@@ -11,6 +11,8 @@ environment:
 dependencies:
   clock: ^1.1.3
   crypto: ^3.0.8
+  pure_dart_webrtc:
+    path: ../dart-webrtc
   unorm_dart: ^0.3.0
 
 dev_dependencies:

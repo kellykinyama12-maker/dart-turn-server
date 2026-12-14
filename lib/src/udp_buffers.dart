@@ -7,6 +7,7 @@
 // event-loop turn drains them; at 4 MB none are lost. The kernel caps the
 // request at net.core.rmem_max / wmem_max, silently.
 
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -54,5 +55,68 @@ int? receiveBufferSize(RawDatagramSocket s) {
     return ByteData.sublistView(b).getInt32(0, Endian.host);
   } catch (_) {
     return null;
+  }
+}
+
+/// Sends datagrams on [socket], retrying the ones it refuses. A refused
+/// send returns 0 and sends nothing - Windows refuses most back-to-back
+/// sends, so a burst (a flight, relayed media) lost all but the first few.
+/// What waits is capped at [maxQueued] datagrams: past it a datagram is
+/// dropped, as a full socket buffer would.
+class DatagramSender {
+  final RawDatagramSocket socket;
+  final int maxQueued;
+  final _queue = <(List<int>, InternetAddress, int, void Function(Object)?)>[];
+  Timer? _timer;
+  bool _closed = false;
+
+  /// Datagrams dropped because the queue was full.
+  int dropped = 0;
+
+  DatagramSender(this.socket, {this.maxQueued = 4096});
+
+  int get queued => _queue.length;
+
+  /// Send [data] to ([address], [port]); [onError] gets a send that threw.
+  void send(List<int> data, InternetAddress address, int port,
+      [void Function(Object error)? onError]) {
+    if (_closed) return;
+    if (_queue.isEmpty) {
+      try {
+        if (socket.send(data, address, port) > 0) return;
+      } catch (e) {
+        onError?.call(e);
+        return;
+      }
+    }
+    if (_queue.length >= maxQueued) {
+      dropped++;
+      return;
+    }
+    _queue.add((data, address, port, onError));
+    _timer ??= Timer(const Duration(milliseconds: 1), _flush);
+  }
+
+  void _flush() {
+    _timer = null;
+    while (_queue.isNotEmpty && !_closed) {
+      final (d, a, p, onError) = _queue.first;
+      try {
+        if (socket.send(d, a, p) == 0) {
+          _timer = Timer(const Duration(milliseconds: 1), _flush);
+          return;
+        }
+      } catch (e) {
+        onError?.call(e);
+      }
+      _queue.removeAt(0);
+    }
+  }
+
+  /// Drop what waits; nothing more is sent.
+  void close() {
+    _closed = true;
+    _timer?.cancel();
+    _queue.clear();
   }
 }
