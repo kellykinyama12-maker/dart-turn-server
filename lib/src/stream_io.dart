@@ -28,6 +28,14 @@ class StreamFramer {
   /// No more frames from this framer (the stream changed hands, or closed).
   void stop() => _stopped = true;
 
+  /// The bytes past the last frame, handed over (RFC 6062: after a
+  /// ConnectionBind they are the peer's).
+  Uint8List takePending() {
+    final b = _buf;
+    _buf = Uint8List(0);
+    return b;
+  }
+
   /// Add [chunk]; [onFrame] for each complete frame. False on bad framing.
   bool add(List<int> chunk, void Function(Uint8List frame) onFrame) {
     if (_stopped) return true;
@@ -78,6 +86,11 @@ class StreamWriter {
   /// Bytes accepted and not yet written out.
   int get pending => _pending;
   bool get closed => _closed;
+
+  /// Completes once everything queued so far is written.
+  Future<void> get drained => (!_flushing && _queue.isEmpty) || _closed
+      ? Future.value()
+      : (_idle ??= Completer<void>()).future;
 
   void add(Uint8List b) {
     if (_closed) return;

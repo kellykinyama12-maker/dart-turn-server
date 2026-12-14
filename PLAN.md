@@ -29,8 +29,8 @@ client and ICE agent.
 | `src/session.js` (2418) | `lib/src/session.dart` + `lib/src/events.dart` | 2 ✅ |
 | `src/server.js` (2501) | `lib/src/server.dart` (+ `net_util.dart`) | 3 ✅ (UDP), 4–6 |
 | `src/socket.js` (1709) | `lib/src/socket.dart` (`TurnSocket`) | 3 ✅ (UDP), 4–6 |
-| `index.js` (256), `index.d.ts` | `lib/turn_server.dart` (`createServer`, `connect`, `getPublicIP`, …) | 3, 7 |
-| `src/ice_candidate.js` (507) | `lib/src/ice/candidate.dart` | 8 |
+| `index.js` (256), `index.d.ts` | `lib/src/client.dart` (`resolveUri`, `connectUri`, `getPublicIP`, `detectNAT`), `lib/turn_server.dart` | 7 ✅ (DTLS: 6) |
+| `src/ice_candidate.js` (507) | `lib/src/ice/candidate.dart` | 8 ✅ |
 | `src/ice_agent.js` (4076) | `lib/src/ice/agent.dart` | 8 |
 | `src/ice_mdns.js` (294) | `lib/src/ice/mdns.dart` | 8 |
 | `src/ice_portmap.js` (335) | `lib/src/ice/portmap.dart` (UPnP / NAT-PMP / PCP) | 8 |
@@ -88,12 +88,44 @@ client and ICE agent.
      - **ws / wss use dart:io's `HttpServer` and `WebSocket`** in place of quico. The `wsServer` option is replaced by `handleWebSocket(ws, source)`.
      - **`stop()` also closes stream connections.** Node's `server.close()` left them open, with their clients already closed.
      - **The Session copies the client's FINGERPRINT use** into its responses, as upstream and coturn do. The client leaves FINGERPRINT out over TLS and wss.
-5. **RFC 6062 TCP relay**: Connect, ConnectionBind, ConnectionAttempt, `allowTcpRelay`, `maxTcpConnectionsPerAllocation`.
+5. **RFC 6062 TCP relay** ✅ (the TCP relay parts of `socket.js` and `server.js`).
+   - **Server:**
+     - a TCP allocation is a listener on a port from the range;
+     - Connect opens a connection to the peer (446 for a second Connect to one peer, 447 on failure, 403 past `maxTcpConnectionsPerAllocation` or to the server's own addresses);
+     - a peer connecting in must have a permission, and gets a ConnectionAttempt;
+     - each connection waits, unread, for its ConnectionBind (30 s), which must carry the control connection's credentials (441);
+     - after that the client connection is a raw pipe to the peer, with backpressure both ways. Bytes sent in the same write as the ConnectionBind go to the peer;
+     - either side closing closes the other, gently and with a deadline; the allocation going closes them all (§5.5);
+     - data connections aren't reaped as idle.
+   - **Client:**
+     - `TurnSocket.connectPeer(peer)` and `acceptConnection(id)` return a `TcpRelayConnection`: raw `input` and `output` over a new TCP or TLS connection that went out authenticated with the control connection's realm and nonce;
+     - 446 when a Connect is in flight, and the 10 s bar after a 447, are enforced locally.
+   - **Tests:** 28 tests end to end on loopback (TCP and TLS). Mutation-checked: 26 mutants, 12 survivors. Six got tests. Five are equivalent: the port pre-check (the bind fails anyway), the bound check in the bind timer (cancelled on bind), the `dataConnection`-listener check (the server always has one), the idle check for data connections (their timer is cancelled), and clearing the framer buffer (stopped afterwards). One isn't deterministically testable on loopback: closing gently versus destroying when the client's FIN arrives. The server reads that FIN only once its queue to the peer has drained, so whether a destroy would lose the last bytes depends on kernel buffers. A slow-peer test guards the behaviour.
+   - **Port notes:**
+     - Connections to peers leave from the relayed port only where the OS allows binding a port the relay is listening on. dart:io has no SO_REUSEPORT, so on Windows (and usually Linux) they leave from an ephemeral port of the relay address, as upstream does on platforms without it.
+     - A pending peer connection isn't read, so its closing isn't noticed until the bind timeout.
+     - The RFC timers are top-level variables (`tcpRelayBindTimeout`, `tcpRelayConnectTimeout`, `tcpConnectRetryWait`) so tests can shorten them.
+     - A data connection is handed over as `input` + `output` (the `Socket`), not a Node duplex.
 6. **DTLS transport** (RFC 7350), including STUN/DTLS on one shared UDP socket (RFC 7983). Decide then whether to reuse dart-webrtc's DTLS through a path dependency (no source changes) or a dedicated DTLS package.
-7. **Client**:
-   - `connect(uri)`, `allocate`, permissions, channels, auto-refresh
-   - `getPublicIP`, NAT detection (RFC 5780), DNS SRV.
-8. **ICE agent**: candidates, full and lite modes, trickle, nomination, consent (RFC 7675), restart, role conflicts, mDNS, UPnP/NAT-PMP/PCP port mapping, TCP passive candidates (RFC 6544).
+7. **Client** ✅ (`index.js`, ported in parallel by a helper agent; DTLS waits for Phase 6). `lib/src/client.dart`.
+   - `resolveUri`: IP literals as they are; otherwise the best SRV record (lowest priority, then highest weight; `_turns._udp` for DTLS, RFC 7350), then an address lookup. A failed lookup keeps what is known.
+   - `connectUri`: a connected `TurnSocket` for a URI or `host[:port]`. tls connects by name so the certificate is checked against it; ws and wss connect as written.
+   - `getPublicIP`: a Binding with a timeout; transaction timeouts, error responses and socket errors all fail the future.
+   - `detectNAT`: RFC 5780 Tests I, II and III, with the same verdict strings as the JS.
+   - **Tests:** 49 tests: URI and SRV units, end to end against `TurnServer`, fake RFC 5780 responders on 127.0.0.1 and 127.0.0.2, silent servers. Mutation-checked: 24 mutants, 2 survivors, both equivalent (a Binding sent after the result is settled goes nowhere; an `'error'` during a `connect()` that still succeeds can't happen in practice).
+   - **Port notes:**
+     - The API returns Futures instead of taking callbacks.
+     - dart:io has no SRV query, so the SRV resolver is injectable (`SrvLookup`). With none, the URI's own host and port are used, as the JS does when SRV fails.
+     - A URI with an explicit port skips SRV (RFC 5928 §3); the JS asks anyway.
+     - `detectNAT` also has a per-test timeout, so a run doesn't wait the full 39.5 s per test. An error response gives `unknown`; the JS had no handler and waited for the overall timeout.
+     - `getPublicIP` returns an `Unsupported` error for DTLS until Phase 6.
+8. **ICE agent**: candidates ✅, then the agent proper (full and lite modes, trickle, nomination, consent (RFC 7675), restart, role conflicts), mDNS, UPnP/NAT-PMP/PCP port mapping, TCP passive candidates (RFC 6544).
+   - **Candidates** (`ice_candidate.js`, ported in parallel by a helper agent): `lib/src/ice/candidate.dart`. `IceCandidate`, the RFC 8445 priorities (pair priority exact to 2^63-2), foundations, RFC 8839 parse and format, validation, mDNS names.
+     - **Tests:** 116 tests. Expected values were produced by running the JS module itself, and a one-off comparison against the JS on about 30,000 random lines matched on every result. Mutation-checked: 57 mutants, 3 survivors. One got a test, one is a weaker `hashCode`, and one was a check that can never fire, so it was removed.
+     - **Deviations:**
+       - Numbers too big for 64 bits make a line invalid.
+       - Extensions keep their order on the line.
+       - Upstream bugs: `computeCandidatePriority('constructor')` and similar names give NaN in the JS; an extension named `__proto__` is dropped by the JS. Both work here.
 
 ## Deviations
 

@@ -15,6 +15,11 @@ const _defaultAlpn = ['stun.turn', 'stun.nat-discovery'];
 /// The frames held per WebSocket while 'accept' decides.
 const _wsPendingMax = 32;
 
+// RFC 6062 data connections: bytes queued one way before reading the other
+// way pauses, and how long a gentle close may take.
+const _pipeHighWater = 256 * 1024;
+const _pipeCloseDeadline = Duration(seconds: 5);
+
 StunAddress _remoteOf(Socket s) {
   try {
     return StunAddress(unmapIPv4(ipText(s.remoteAddress)), s.remotePort);
@@ -152,6 +157,11 @@ extension StreamTransports on TurnServer {
     var closed = false;
     late final StreamSubscription<List<int>> sub;
     final framer = StreamFramer();
+    // RFC 6062 §5.4: after a ConnectionBind, a raw pipe to this peer socket.
+    Socket? dataPeer;
+    StreamWriter? peerWriter;
+    StreamSubscription<Uint8List>? peerSub;
+    void Function()? release;
 
     void teardown() {
       if (closed) return;
@@ -160,6 +170,9 @@ extension StreamTransports on TurnServer {
       idle?.cancel();
       sub.cancel();
       conn.destroy();
+      peerSub?.cancel();
+      dataPeer?.destroy();
+      release?.call();
       final c = client;
       if (c != null) {
         c.close();
@@ -168,18 +181,53 @@ extension StreamTransports on TurnServer {
     }
 
     _streams.add(teardown);
-    sub = conn.input.listen((chunk) {
-      last = _now();
-      final c = client;
-      if (c == null || closed) return;
-      // Not STUN and not ChannelData: the stream is out of step - closed.
-      if (!framer.add(chunk, c.feed)) {
-        _clientError(StateError('bad STUN framing'), transport, src);
-        teardown();
+    // Client → peer, with backpressure: a slow peer stops our reading.
+    void toPeer(List<int> chunk) {
+      final pw = peerWriter!;
+      pw.add(chunk is Uint8List ? chunk : Uint8List.fromList(chunk));
+      if (pw.pending > _pipeHighWater && !sub.isPaused) {
+        sub.pause();
+        pw.drained.then((_) {
+          if (!closed) sub.resume();
+        });
       }
-    },
+    }
+
+    sub = conn.input.listen(
+        (chunk) {
+          last = _now();
+          final c = client;
+          if (c == null || closed) return;
+          if (peerWriter != null) {
+            toPeer(chunk);
+            return;
+          }
+          // Not STUN and not ChannelData: the stream is out of step - closed.
+          if (!framer.add(chunk, c.feed)) {
+            _clientError(StateError('bad STUN framing'), transport, src);
+            teardown();
+            return;
+          }
+          // That was the ConnectionBind: what follows it is the peer's.
+          if (peerWriter != null) {
+            final rest = framer.takePending();
+            if (rest.isNotEmpty) toPeer(rest);
+          }
+        },
         onError: (Object e) => _clientError(e, transport, src),
-        onDone: teardown);
+        onDone: () {
+          // §5.5: either side closing closes the other - gently, so what is
+          // queued is written first, with a deadline.
+          final pw = peerWriter;
+          if (pw == null) {
+            teardown();
+            return;
+          }
+          pw
+              .close()
+              .timeout(_pipeCloseDeadline, onTimeout: () {})
+              .whenComplete(teardown);
+        });
     // Nothing is read until 'accept' decides: the kernel holds the bytes,
     // not our heap.
     sub.pause();
@@ -208,6 +256,40 @@ extension StreamTransports on TurnServer {
         writer.add(padChannelDataForStream(buf));
       }, conn.local, transport, cfg);
       client = c;
+      c.on('dataConnection', (Socket p, StunAddress peer, void Function() rel) {
+        if (closed) {
+          p.destroy();
+          rel();
+          return;
+        }
+        dataPeer = p;
+        release = rel;
+        // The idle reaper leaves a data connection alone.
+        idle?.cancel();
+        idle = null;
+        framer.stop();
+        peerWriter = StreamWriter(p, onError: (_) => teardown());
+        // Peer → client, with what the peer sent before the bind (held in
+        // the kernel until now).
+        late final StreamSubscription<Uint8List> ps;
+        ps = peerSub = p.listen(
+            (chunk) {
+              writer.add(chunk);
+              if (writer.pending > _pipeHighWater && !ps.isPaused) {
+                ps.pause();
+                writer.drained.then((_) {
+                  if (!closed) ps.resume();
+                });
+              }
+            },
+            onError: (_) => teardown(),
+            onDone: () {
+              writer
+                  .close()
+                  .timeout(_pipeCloseDeadline, onTimeout: () {})
+                  .whenComplete(teardown);
+            });
+      });
       // With the local port: one source may reach two of our listeners of
       // the same transport, and the second would shadow the first.
       key = '$transport:${src.ip}:${src.port}:${conn.local?.port ?? 0}';
@@ -220,7 +302,7 @@ extension StreamTransports on TurnServer {
           : context.idleTimeout;
       if (limit > 0) {
         void check() {
-          if (closed) return;
+          if (closed || dataPeer != null) return;
           final quiet = _now() - last;
           final allocated = c.getAllocation() != null;
           if (allocated || quiet < limit) {

@@ -13,6 +13,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
+
 import 'events.dart';
 import 'net_util.dart';
 import 'session.dart';
@@ -242,10 +244,109 @@ class _UdpRelay {
 }
 
 class _Bound {
-  final RawDatagramSocket sock;
+  final RawDatagramSocket? sock;
   final StunAddress address;
   final Uint8List? token;
-  _Bound(this.sock, this.address, this.token);
+
+  /// RFC 6062: a TCP relayed address is a listener, and [local] the address
+  /// it is bound to (where connections to peers leave from).
+  final ServerSocket? tcp;
+  final StunAddress? local;
+  _Bound(RawDatagramSocket this.sock, this.address, this.token)
+      : tcp = null,
+        local = null;
+  _Bound.tcp(ServerSocket this.tcp, this.address, this.local)
+      : sock = null,
+        token = null;
+
+  void close() {
+    sock?.close();
+    final t = tcp;
+    if (t != null) {
+      _tcpRelayPorts.remove(t.port);
+      t.close();
+    }
+  }
+}
+
+// ------------------------------------------------------ RFC 6062 state --
+
+/// RFC 6062 timers: how long a peer data connection waits for its
+/// ConnectionBind (§5.2, §5.3), and how long a Connect may take - "at least
+/// 30 seconds" (§5.2). Variables so tests can shorten them.
+var tcpRelayBindTimeout = const Duration(seconds: 30);
+var tcpRelayConnectTimeout = const Duration(seconds: 30);
+
+/// §4.3: after a 447, the same peer isn't tried again for 10 s.
+var tcpConnectRetryWait = const Duration(seconds: 10);
+
+/// One peer data connection of a TCP allocation.
+class _TcpRelayConn {
+  final int id;
+  final StunAddress peer;
+  final TurnSocket owner;
+  final String? username;
+  final String? realm;
+
+  /// Null while connecting out.
+  Socket? sock;
+
+  /// connecting | pending | bound
+  String state;
+  Timer? timer;
+  bool dead = false;
+  _TcpRelayConn(
+      this.id, this.peer, this.owner, this.username, this.realm, this.state);
+}
+
+// By CONNECTION-ID, process-wide: the ConnectionBind that claims one comes on
+// a new connection - another TurnSocket, another Session.
+final _tcpRelayConns = <int, _TcpRelayConn>{};
+
+// TCP relay ports this process listens on.
+final _tcpRelayPorts = <int>{};
+
+final _secureRandom = Random.secure();
+
+int _newConnectionId() {
+  int id;
+  do {
+    id = _secureRandom.nextInt(1 << 32);
+  } while (id == 0 || _tcpRelayConns.containsKey(id));
+  return id;
+}
+
+// The nonce scope of the control connection that owns a pending connection
+// id: a ConnectionBind may carry the control connection's nonce.
+String? _connectionNonceScope(int id) {
+  final e = _tcpRelayConns[id];
+  if (e == null || e.state != 'pending' || e.owner._destroyed) return null;
+  final s = e.owner.session.context.source;
+  return s == null ? null : '${s.ip}:${s.port}';
+}
+
+/// A TCP connection to a peer through the relay (RFC 6062), client side:
+/// raw bytes both ways, no STUN.
+class TcpRelayConnection {
+  final int connectionId;
+
+  /// The peer, when known (connectPeer; acceptConnection learns it from
+  /// the ConnectionAttempt).
+  final StunAddress? peer;
+  final Stream<Uint8List> input;
+  final IOSink output;
+  final void Function() _destroy;
+  TcpRelayConnection(
+      this.connectionId, this.peer, this.input, this.output, this._destroy);
+
+  /// Write what is queued, then FIN.
+  Future<void> close() async {
+    try {
+      await output.close();
+    } catch (_) {}
+  }
+
+  void destroy() => _destroy();
 }
 
 // ------------------------------------------------------------ options --
@@ -397,6 +498,16 @@ class TurnSocket {
 
   bool _destroyed = false;
   _UdpRelay? _relay;
+  ServerSocket? _tcpRelay;
+  StunAddress? _tcpLocal;
+  final _tcpConns = <int, _TcpRelayConn>{};
+  final _connectFailedAt = <String, int>{};
+  final _connectInFlight = <String>{};
+
+  // Client: a data connection handed over as a raw stream (RFC 6062 §4.3).
+  StreamController<Uint8List>? _detached;
+  StreamSubscription<Uint8List>? _streamSub;
+  StreamFramer? _framer;
   StunAddress? _relayAddress;
   bool _relayIsTcp = false;
   Map<String, (_UdpRelay, bool Function(Uint8List))>? _localReplies;
@@ -445,6 +556,7 @@ class TurnSocket {
         allowMulticast: o.allowMulticast,
         allowPrivatePeers: o.allowPrivatePeers,
         isOwnRelayIp: isOwnRelayIp,
+        connectionNonceScope: _connectionNonceScope,
         isSelfServiceIp: o.isSelfServiceIp,
         allowedPeers: o.allowedPeers,
         deniedPeers: o.deniedPeers,
@@ -529,6 +641,8 @@ class TurnSocket {
           change);
     });
 
+    _wireTcpRelay();
+
     session.on('error', (Object err) => _ev.emit('error', [err]));
 
     // Client side.
@@ -578,7 +692,7 @@ class TurnSocket {
       return;
     }
     if (stale) {
-      bound.sock.close();
+      bound.close();
       return;
     }
     try {
@@ -586,18 +700,27 @@ class TurnSocket {
     } catch (e) {
       // A throw here (an address that can't be encoded, say) fails this one
       // allocation, not the process.
-      bound.sock.close();
+      bound.close();
       _ev.emit('error', [e]);
       session.dropAllocation(alloc);
       return;
     }
-    final relay = _UdpRelay(bound.sock)
-      ..onMessage = _onPeerDatagram
-      ..onError = _onRelayError;
-    _relay = relay;
     _relayAddress = bound.address;
-    _relayIsTcp = alloc.transport == StunTransport.tcp;
-    if (!_relayIsTcp) _localRelays[_relayKey(bound.address)] = this;
+    final tcp = bound.tcp;
+    if (tcp != null) {
+      _relayIsTcp = true;
+      _tcpRelay = tcp;
+      _tcpLocal = bound.local;
+      tcp.listen(_onIncomingPeer,
+          onError: (Object e) => _ev.emit('error', [e]));
+    } else {
+      _relay = _UdpRelay(bound.sock!)
+        ..onMessage = _onPeerDatagram
+        ..onError = _onRelayError;
+      // In-process hand-over is for datagrams; a TCP relay is reached
+      // through its listener.
+      _localRelays[_relayKey(bound.address)] = this;
+    }
     _addRelayIp(bound.address.ip);
     _announced[alloc] = true;
     _ev.emit('allocate', [alloc]);
@@ -606,8 +729,10 @@ class TurnSocket {
   static String _relayKey(StunAddress a) => '${a.ip}:${a.port}';
 
   void _releaseRelay() {
-    final relay = _relay;
-    if (relay == null) return;
+    // RFC 6062 §5.5: the allocation's data connections go with it.
+    _closeTcpRelayConnections();
+    final relay = _relay, tcp = _tcpRelay;
+    if (relay == null && tcp == null) return;
     final addr = _relayAddress;
     if (addr != null) {
       if (identical(_localRelays[_relayKey(addr)], this)) {
@@ -615,8 +740,14 @@ class TurnSocket {
       }
       _removeRelayIp(addr.ip);
     }
-    relay.close();
+    relay?.close();
+    if (tcp != null) {
+      _tcpRelayPorts.remove(tcp.port);
+      tcp.close();
+    }
     _relay = null;
+    _tcpRelay = null;
+    _tcpLocal = null;
     _relayIsTcp = false;
     _relayAddress = null;
     _localReplies = null;
@@ -691,7 +822,7 @@ class TurnSocket {
     }
 
     if (alloc.transport == StunTransport.tcp) {
-      throw UnsupportedError('RFC 6062 TCP relay: phase 5');
+      return _allocateTcpRelay(relayIp, externalIp, minPort, maxPort);
     }
 
     // RESERVATION-TOKEN: the port reserved by an earlier EVEN-PORT.
@@ -880,6 +1011,369 @@ class TurnSocket {
     return fn;
   }
 
+  // ------------------------------------------------- RFC 6062 TCP relay --
+
+  // A TCP relayed address: a listener on a free port of the range.
+  Future<_Bound> _allocateTcpRelay(
+      String relayIp, String externalIp, int minPort, int maxPort) async {
+    final count = maxPort >= minPort ? maxPort - minPort + 1 : 0;
+    final start = count > 0 ? _rand.nextInt(count) : 0;
+    for (var attempts = 0; attempts < min(count, 2000); attempts++) {
+      final port = minPort + (start + attempts) % count;
+      if (_tcpRelayPorts.contains(port)) continue;
+      final ServerSocket srv;
+      try {
+        srv = await ServerSocket.bind(relayIp, port);
+      } catch (_) {
+        continue;
+      }
+      if (!_tcpRelayPorts.add(port)) {
+        // Taken by one of ours meanwhile.
+        srv.close();
+        continue;
+      }
+      return _Bound.tcp(
+          srv, StunAddress(externalIp, port), StunAddress(relayIp, port));
+    }
+    throw StateError('No available relay port in range');
+  }
+
+  int get _tcpMaxConns => options.maxTcpConnectionsPerAllocation > 0
+      ? options.maxTcpConnectionsPerAllocation
+      : 8;
+
+  _TcpRelayConn _registerTcpConn(StunAddress peer, String state) {
+    final e = _TcpRelayConn(_newConnectionId(), peer, this,
+        session.getAllocation()?.username, session.context.realm, state);
+    _tcpRelayConns[e.id] = e;
+    _tcpConns[e.id] = e;
+    return e;
+  }
+
+  void _unregisterTcpConn(_TcpRelayConn e) {
+    e.dead = true;
+    e.timer?.cancel();
+    e.timer = null;
+    if (identical(_tcpRelayConns[e.id], e)) _tcpRelayConns.remove(e.id);
+    if (identical(_tcpConns[e.id], e)) _tcpConns.remove(e.id);
+  }
+
+  // Up and unread: what the peer sends waits in the kernel, its window
+  // shrinking, until a ConnectionBind claims it - or 30 s pass.
+  void _attachTcpSock(_TcpRelayConn e, Socket sock) {
+    e.sock = sock;
+    e.state = 'pending';
+    e.timer = Timer(tcpRelayBindTimeout, () {
+      e.timer = null;
+      if (e.state == 'bound') return;
+      sock.destroy();
+      _unregisterTcpConn(e);
+    });
+  }
+
+  void _closeTcpRelayConnections() {
+    for (final e in List.of(_tcpConns.values)) {
+      _unregisterTcpConn(e);
+      e.sock?.destroy();
+    }
+    _tcpConns.clear();
+  }
+
+  // RFC 6062 §5.3: a peer connected to the relayed address. Closed at once
+  // without a permission for it, or past the per-allocation limit.
+  void _onIncomingPeer(Socket sock) {
+    final StunAddress peer;
+    try {
+      peer =
+          StunAddress(unmapIPv4(ipText(sock.remoteAddress)), sock.remotePort);
+    } catch (_) {
+      sock.destroy();
+      return;
+    }
+    if (_destroyed ||
+        !_relayIsTcp ||
+        session.getAllocation() == null ||
+        !session.hasPermission(peer.ip) ||
+        _tcpConns.length >= _tcpMaxConns) {
+      sock.destroy();
+      return;
+    }
+    try {
+      sock.setOption(SocketOption.tcpNoDelay, true);
+    } catch (_) {}
+    final e = _registerTcpConn(peer, 'pending');
+    _attachTcpSock(e, sock);
+    try {
+      session.connectionAttempt(peer, e.id);
+    } catch (err) {
+      _unregisterTcpConn(e);
+      sock.destroy();
+      _ev.emit('error', [err]);
+    }
+  }
+
+  // RFC 6062 §5.2: to the peer from the relayed address, which the peer was
+  // told about and may accept connections from only. A port this process
+  // already listens on can't be bound again without SO_REUSEPORT on both
+  // sockets, which dart:io doesn't offer: then from an ephemeral port of the
+  // relay address, as upstream does on such platforms.
+  Future<Socket> _connectFromRelay(StunAddress peer) async {
+    final l = _tcpLocal!;
+    final any = l.ip == '0.0.0.0' || l.ip == '::';
+    final src = any ? (peer.ip.contains(':') ? '::' : '0.0.0.0') : l.ip;
+    try {
+      return await Socket.connect(peer.ip, peer.port,
+          sourceAddress: src,
+          sourcePort: l.port,
+          timeout: tcpRelayConnectTimeout);
+    } on SocketException catch (e) {
+      if (!e.message.contains('Bind')) rethrow;
+    }
+    return Socket.connect(peer.ip, peer.port,
+        sourceAddress: any ? null : src, timeout: tcpRelayConnectTimeout);
+  }
+
+  void _wireTcpRelay() {
+    // §5.2: the Connect checks that need the connections; the Session made
+    // the rest.
+    session.on('connect_peer', (StunAddress peer, Function cb) {
+      if (_destroyed || !_relayIsTcp || _tcpRelay == null) {
+        cb(const StunCodeException(447));
+        return;
+      }
+      // One connection per peer address, in any state.
+      for (final e in _tcpConns.values) {
+        if (e.peer.ip == peer.ip && e.peer.port == peer.port) {
+          cb(const StunCodeException(446));
+          return;
+        }
+      }
+      if (_tcpConns.length >= _tcpMaxConns) {
+        cb(const StunCodeException(403));
+        return;
+      }
+      // Nor into this server's own listeners or relay ports.
+      final self = options.isSelfService;
+      if (self != null && self(peer.ip, peer.port)) {
+        cb(const StunCodeException(403));
+        return;
+      }
+      final e = _registerTcpConn(peer, 'connecting');
+      _connectFromRelay(peer).then((sock) {
+        if (e.dead || _destroyed) {
+          sock.destroy();
+          return;
+        }
+        try {
+          sock.setOption(SocketOption.tcpNoDelay, true);
+        } catch (_) {}
+        _attachTcpSock(e, sock);
+        cb(null, e.id);
+      }, onError: (Object err) {
+        if (e.dead || _destroyed) return;
+        _unregisterTcpConn(e);
+        cb(StunCodeException(447, '$err'));
+      });
+    });
+
+    // §5.4, on the TurnSocket of the new connection the ConnectionBind came
+    // on. On success the Server ('dataConnection') turns this connection
+    // into a raw pipe to the peer; without a listener there is nothing to
+    // pipe through.
+    session.on('connection_bind',
+        (int id, ConnectionBindInfo info, Function cb) {
+      final e = _tcpRelayConns[id];
+      final sock = e?.sock;
+      if (e == null ||
+          e.state != 'pending' ||
+          sock == null ||
+          e.owner._destroyed) {
+        cb(const StunCodeException(400));
+        return;
+      }
+      // §4.3: the control connection's credentials (441 Wrong Credentials).
+      if (info.username != e.username || info.realm != e.realm) {
+        cb(const StunCodeException(441));
+        return;
+      }
+      if (_ev.listenerCount('dataConnection') == 0) {
+        cb(const StunCodeException(400));
+        return;
+      }
+      e.state = 'bound';
+      e.timer?.cancel();
+      e.timer = null;
+      cb(null, () {
+        _ev.emit('dataConnection',
+            [sock, e.peer, () => e.owner._unregisterTcpConn(e)]);
+      });
+    });
+  }
+
+  /// Client, RFC 6062 §4.3: Connect to [peer] on this control connection,
+  /// then bind the data connection. A 447 bars the peer for 10 s; two
+  /// Connects to one peer are never outstanding (446).
+  Future<TcpRelayConnection> connectPeer(StunAddress peer) {
+    if (isServer) {
+      return Future.error(StateError('connectPeer is client-side'));
+    }
+    final key = '${peer.ip}:${peer.port}';
+    if (_connectInFlight.contains(key)) {
+      return Future.error(const StunCodeException(
+          446, 'a Connect to this peer is in progress'));
+    }
+    final failed = _connectFailedAt[key];
+    if (failed != null &&
+        clock.now().millisecondsSinceEpoch - failed <
+            tcpConnectRetryWait.inMilliseconds) {
+      return Future.error(const StunCodeException(447,
+          'Connect to this peer failed less than 10 s ago (RFC 6062 §4.3)'));
+    }
+    _connectInFlight.add(key);
+    final done = Completer<TcpRelayConnection>();
+    Uint8List? tid;
+    late void Function(StunMessage) onOk;
+    late void Function(StunMessage, Object?) onErr;
+    late void Function() onTimeout, onViolation;
+    void cleanup() {
+      _connectInFlight.remove(key);
+      session.off('connect:success', onOk);
+      session.off('connect:error', onErr);
+      session.off('timeout', onTimeout);
+      session.off('integrity_violation', onViolation);
+    }
+
+    bool mine(StunMessage m) {
+      final t = tid;
+      if (t == null || t.length != m.transactionId.length) return false;
+      for (var i = 0; i < t.length; i++) {
+        if (t[i] != m.transactionId[i]) return false;
+      }
+      return true;
+    }
+
+    onOk = (m) {
+      if (!mine(m)) return;
+      cleanup();
+      final id = m.getAttribute(StunAttr.connectionId);
+      if (id is! int) {
+        done.completeError(StateError('Connect success without CONNECTION-ID'));
+        return;
+      }
+      done.complete(acceptConnection(id, peer: peer));
+    };
+    onErr = (m, err) {
+      if (!mine(m)) return;
+      cleanup();
+      final code = err is StunErrorValue ? err.code : 500;
+      if (code == 447) {
+        _connectFailedAt[key] = clock.now().millisecondsSinceEpoch;
+      }
+      done.completeError(StunCodeException(code, 'Connect failed: $err'));
+    };
+    onTimeout = () {
+      cleanup();
+      done.completeError(TimeoutException('Connect timed out'));
+    };
+    onViolation = () {
+      cleanup();
+      done.completeError(StateError(
+          'Connect failed: the response failed its integrity check'));
+    };
+    session.on('connect:success', onOk);
+    session.on('connect:error', onErr);
+    session.on('timeout', onTimeout);
+    session.on('integrity_violation', onViolation);
+    session.connect(peer, (e, t) => tid = t);
+    return done.future;
+  }
+
+  /// Client, RFC 6062 §4.3/§4.4: a new connection to the same server, with
+  /// the same credentials, carrying only a ConnectionBind for
+  /// [connectionId] (from a ConnectionAttempt, or a Connect). On success it
+  /// is the data connection to the peer.
+  Future<TcpRelayConnection> acceptConnection(int connectionId,
+      {StunAddress? peer}) async {
+    if (isServer) throw StateError('acceptConnection is client-side');
+    if (_transportType != 'tcp' && _transportType != 'tls') {
+      throw StateError('RFC 6062 data connections need a TCP or TLS transport');
+    }
+    final sc = session.context;
+    final d = TurnSocket(TurnSocketOptions(
+      server: options.server,
+      port: options.port,
+      transportType: _transportType,
+      software: options.software,
+      authMech: sc.authMech,
+      username: sc.username,
+      password: sc.password,
+      ca: options.ca,
+      rejectUnauthorized: options.rejectUnauthorized,
+      alpnProtocols: options.alpnProtocols,
+      socketBufferSize: options.socketBufferSize,
+    ));
+    // The first ConnectionBind goes out authenticated with the control
+    // connection's realm and nonce, as coturn's client does: coturn answers
+    // an unauthenticated one with 401 and closes (one try per connection).
+    // A server that wants a fresh nonce answers 438 and the session retries.
+    final ds = d.session.context;
+    ds.realm = sc.realm;
+    ds.nonce = sc.nonce;
+    ds.passwordAlgorithm = sc.passwordAlgorithm;
+    ds.passwordAlgorithms = sc.passwordAlgorithms;
+    final done = Completer<TcpRelayConnection>();
+    void fail(Object err) {
+      if (done.isCompleted) return;
+      // Completed before closing: close() emits 'close', which lands here.
+      done.completeError(err);
+      d.close();
+    }
+
+    d.on('error', fail);
+    d.on(
+        'close',
+        () => fail(StateError(
+            'data connection closed before ConnectionBind succeeded')));
+    d.session.on('connection_bind:success', (StunMessage _) {
+      if (done.isCompleted) return;
+      done.complete(d._detach(connectionId, peer));
+    });
+    d.session.on('connection_bind:error', (StunMessage _, Object? err) {
+      final code = err is StunErrorValue ? err.code : 500;
+      fail(StunCodeException(code, 'ConnectionBind failed: $err'));
+    });
+    d.session.on(
+        'timeout', () => fail(TimeoutException('ConnectionBind timed out')));
+    d.session.on(
+        'integrity_violation',
+        () => fail(StateError(
+            'ConnectionBind failed: the response failed its integrity check')));
+    try {
+      await d.connect();
+    } catch (e) {
+      fail(e);
+      return done.future;
+    }
+    d.session.connectionBind(connectionId);
+    return done.future;
+  }
+
+  // The ConnectionBind succeeded: from the next byte on, this connection
+  // carries the peer's data. The stream is handed over - what was read past
+  // the response first - and this TurnSocket is done with it.
+  TcpRelayConnection _detach(int connectionId, StunAddress? peer) {
+    final s = _stream!;
+    final c = StreamController<Uint8List>(
+        onPause: () => _streamSub?.pause(),
+        onResume: () => _streamSub?.resume(),
+        onCancel: () => _streamSub?.cancel());
+    _detached = c;
+    _framer?.stop();
+    _destroyed = true;
+    session.close();
+    return TcpRelayConnection(connectionId, peer, c.stream, s, s.destroy);
+  }
+
   // ------------------------------------------------------ client side --
 
   /// Client: open the transport to the TURN server - udp, tcp, tls, ws or
@@ -953,12 +1447,35 @@ class TurnSocket {
     } catch (_) {}
     _stream = s;
     _writer = StreamWriter(s, onError: (e) => _ev.emit('error', [e]));
-    final framer = StreamFramer(resync: true);
-    s.listen((chunk) {
+    final framer = _framer = StreamFramer(resync: true);
+    _streamSub = s.listen((chunk) {
+      final d = _detached;
+      if (d != null) {
+        d.add(chunk);
+        return;
+      }
       if (!_destroyed) framer.add(chunk, session.message);
+      // A ConnectionBind success in that chunk: the rest is the peer's.
+      final d2 = _detached;
+      if (d2 != null) {
+        final rest = framer.takePending();
+        if (rest.isNotEmpty) d2.add(rest);
+      }
     }, onError: (Object e) {
-      if (!_destroyed) _ev.emit('error', [e]);
-    }, onDone: close);
+      final d = _detached;
+      if (d != null) {
+        d.addError(e);
+      } else if (!_destroyed) {
+        _ev.emit('error', [e]);
+      }
+    }, onDone: () {
+      final d = _detached;
+      if (d != null) {
+        d.close();
+      } else {
+        close();
+      }
+    });
   }
 
   Future<void> _connectWs(String host) async {
