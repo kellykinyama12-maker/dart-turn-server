@@ -4,7 +4,10 @@ library;
 
 export 'src/client.dart';
 export 'src/events.dart';
+export 'src/ice/agent.dart';
 export 'src/ice/candidate.dart';
+export 'src/ice/mdns.dart';
+export 'src/ice/portmap.dart';
 export 'src/net_util.dart';
 export 'src/peer_policy.dart';
 export 'src/raw_socket.dart';

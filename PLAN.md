@@ -31,9 +31,9 @@ client and ICE agent.
 | `src/socket.js` (1709) | `lib/src/socket.dart` (`TurnSocket`) | 3 ✅ (UDP), 4–6 |
 | `index.js` (256), `index.d.ts` | `lib/src/client.dart` (`resolveUri`, `connectUri`, `getPublicIP`, `detectNAT`), `lib/turn_server.dart` | 7 ✅ |
 | `src/ice_candidate.js` (507) | `lib/src/ice/candidate.dart` | 8 ✅ |
-| `src/ice_agent.js` (4076) | `lib/src/ice/agent.dart` | 8 |
-| `src/ice_mdns.js` (294) | `lib/src/ice/mdns.dart` | 8 |
-| `src/ice_portmap.js` (335) | `lib/src/ice/portmap.dart` (UPnP / NAT-PMP / PCP) | 8 |
+| `src/ice_agent.js` (4076) | `lib/src/ice/agent.dart` + `agent_io.dart` | 8 ✅ |
+| `src/ice_mdns.js` (294) | `lib/src/ice/mdns.dart` + `mdns_backend.dart` | 8 ✅ |
+| `src/ice_portmap.js` (335) | `lib/src/ice/portmap.dart` + `portmap_backend.dart` (NAT-PMP / PCP) | 8 ✅ |
 
 ## Phases
 
@@ -141,7 +141,39 @@ client and ICE agent.
      - dart:io has no SRV query, so the SRV resolver is injectable (`SrvLookup`). With none, the URI's own host and port are used, as the JS does when SRV fails.
      - A URI with an explicit port skips SRV (RFC 5928 §3); the JS asks anyway.
      - `detectNAT` also has a per-test timeout, so a run doesn't wait the full 39.5 s per test. An error response gives `unknown`; the JS had no handler and waited for the overall timeout.
-8. **ICE agent**: candidates ✅, then the agent proper (full and lite modes, trickle, nomination, consent (RFC 7675), restart, role conflicts), mDNS, UPnP/NAT-PMP/PCP port mapping, TCP passive candidates (RFC 6544).
+8. **ICE agent** ✅ (`ice_agent.js`, `ice_candidate.js`, `ice_mdns.js`, `ice_portmap.js`; ported in parallel by four helper agents, then reviewed, integrated and mutation-checked again).
+   - **Agent** (`lib/src/ice/agent.dart` + `agent_io.dart`):
+     - full ICE and ICE-Lite; vanilla and trickle gathering (host, srflx, relay through `TurnSocket`, port-mapped srflx, mDNS-concealed host, passive TCP host for lite servers);
+     - checks and nomination as libwebrtc runs them: ping intervals, writable/unreliable/timeout states, receiving, switching, pruning, RTT smoothing;
+     - lite liveness, restart, TURN permissions with refresh, peer-reflexive candidates, role conflicts, a shared external socket (`handlePacket`/`hasValidatedPair`);
+     - I/O, interfaces, DNS and TURN are injectable.
+     - **Tests:** 128 units on a fake network under `fake_async`, and 6 loopback end-to-end tests (full↔full with a restart, full↔lite on a shared socket, relay only through a real `TurnServer`, srflx, and mDNS concealment between two agents).
+     - **Mutation-checked:** the porting agent's 75 mutants (74 caught, 1 same-millisecond race). An independent 16 on the timing constants: 15 caught. The survivor is upstream behaviour: the 480 ms strong interval is always clamped to the 250 ms wake-up (`min(interval, 250)`), so it never shows.
+     - **Upstream bugs fixed:**
+       - media on a relayed peer-reflexive pair went to the TURN client with arguments swapped;
+       - the 4-minute TURN permission refresh was a no-op;
+       - a socket whose bind finished after `close()` leaked;
+       - a bind failure emitted `error` (a crash in Node with no listener).
+     - **Deviations:**
+       - `error` is emitted only with a listener;
+       - `setContext` takes a map;
+       - the packet kind is an enum;
+       - remote candidates are copied, not mutated;
+       - `portRange` and `components` are accepted but unused, as upstream.
+   - **mDNS** (`mdns.dart` + `mdns_backend.dart`): the refcounted shared adapter, plus a native RFC 6762 responder and resolver over UDP 224.0.0.251:5353 (`mdns-local` has no Dart equivalent).
+     - 63 tests, including real multicast; 45 mutants, 2 equivalent.
+     - **Upstream bugs fixed:**
+       - a late result from a released instance could reach a new resolve;
+       - any handle could unregister any address, even after release; a handle now gives back only its own registrations.
+     - **Simplifications:** no probing or conflict renaming. Names are UUIDs, so RFC 6762 §3.1.1 allows skipping the probe.
+   - **Port mapping** (`portmap.dart` + `portmap_backend.dart`): the refcounted adapter, plus a native NAT-PMP (RFC 6886) and PCP (RFC 6887) client: PCP first with NAT-PMP fallback, renewal at half-life, delete on unmap.
+     - 73 tests against a fake gateway; 45 mutants, all caught.
+     - **No UPnP IGD:** mapping works only on routers with NAT-PMP or PCP.
+     - **Upstream bugs fixed:**
+       - the time budget didn't cover negotiation;
+       - a mapping that landed after release leaked;
+       - `unmapPort` could remove another agent's mapping;
+       - fail-fast after a dead gateway was unreliable.
    - **Candidates** (`ice_candidate.js`, ported in parallel by a helper agent): `lib/src/ice/candidate.dart`. `IceCandidate`, the RFC 8445 priorities (pair priority exact to 2^63-2), foundations, RFC 8839 parse and format, validation, mDNS names.
      - **Tests:** 116 tests. Expected values were produced by running the JS module itself, and a one-off comparison against the JS on about 30,000 random lines matched on every result. Mutation-checked: 57 mutants, 3 survivors. One got a test, one is a weaker `hashCode`, and one was a check that can never fire, so it was removed.
      - **Deviations:**
